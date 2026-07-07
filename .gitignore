@@ -1,0 +1,22 @@
+## .NET
+bin/
+obj/
+publish/
+
+## IDE
+.vs/
+.vscode/
+*.user
+*.suo
+*.userprefs
+
+## OS
+Thumbs.db
+.DS_Store
+
+## Build outputs
+*.nupkg
+*.snupkg
+
+## Logs
+logs/
