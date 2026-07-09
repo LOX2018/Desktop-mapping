@@ -33,7 +33,7 @@ public class DesktopWatcher : IDisposable
     private static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandle(string moduleName);
+    private static extern IntPtr GetModuleHandle(string? moduleName);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -168,10 +168,11 @@ public class DesktopWatcher : IDisposable
     private void InstallKeyboardHook()
     {
         _hookProc = HookCallback;
-        using var process = System.Diagnostics.Process.GetCurrentProcess();
-        using var module = process.MainModule;
+        // 低级别钩子需传入包含回调过程的模块句柄。
+        // 使用 GetModuleHandle(null) 返回当前进程 EXE 基址，
+        // 在单文件自包含发布与多文件发布下均有效（原先按 .dll 名查找在单文件发布下会失败）。
         _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc,
-            GetModuleHandle(process.ProcessName + ".dll"), 0);
+            GetModuleHandle(null), 0);
         if (_hookId != IntPtr.Zero)
             Logger.Info("键盘钩子已安装");
         else
@@ -453,8 +454,17 @@ public class DesktopWatcher : IDisposable
             dynamic shellObj = Activator.CreateInstance(shellType)!;
             dynamic shortcut = shellObj.CreateShortcut(shortcutPath)!;
             string target = shortcut.TargetPath;
+            string description = shortcut.Description ?? "";
             Marshal.ReleaseComObject(shortcut);
             Marshal.ReleaseComObject(shellObj);
+
+            // 仅缓存本程序创建的归档快捷方式（Description 含标记），
+            // 避免用户手动放置的其它快捷方式在被删除时误删其指向的源文件。
+            if (!description.Contains(Services.ShortcutCreator.ShortcutMarker))
+            {
+                Logger.Info($"非归档快捷方式，忽略联动: {Path.GetFileName(shortcutPath)}");
+                return;
+            }
 
             if (!string.IsNullOrWhiteSpace(target))
             {
@@ -462,7 +472,7 @@ public class DesktopWatcher : IDisposable
                 {
                     _shortcutTargetCache[shortcutPath] = target;
                 }
-                Logger.Info($"缓存快捷方式目标: {Path.GetFileName(shortcutPath)} -> {target}");
+                Logger.Info($"缓存归档快捷方式目标: {Path.GetFileName(shortcutPath)} -> {target}");
             }
         }
         catch (Exception ex)
@@ -545,18 +555,142 @@ public class DesktopWatcher : IDisposable
             _trackedDefaultItems.Remove(path); // 清理跟踪
         }
 
-        try
+        // 防抖只保证“文件名已确认”，无法保证“写入/解压已完成”。
+        // 解压压缩包时目标文件夹会被持续写入，若此刻移动会导致后续文件解压失败。
+        // 因此在后台线程等待项真正稳定后再触发就绪，避免阻塞计时器线程。
+        Task.Run(() =>
         {
-            bool exists = isDir ? Directory.Exists(path) : File.Exists(path);
-            if (exists)
+            try
             {
+                bool exists = isDir ? Directory.Exists(path) : File.Exists(path);
+                if (!exists) return;
+
+                if (!WaitUntilStable(path, isDir))
+                {
+                    Logger.Warn($"项未稳定或已消失，跳过: {Path.GetFileName(path)}");
+                    return;
+                }
+
                 Logger.Info($"项就绪: {Path.GetFileName(path)} ({(isDir ? "文件夹" : "文件")})");
                 ItemReady?.Invoke(path, isDir);
             }
-        }
-        catch (Exception ex)
+            catch (Exception ex)
+            {
+                Logger.Error($"就绪处理异常: {path}", ex);
+            }
+        });
+    }
+
+    // ========== 稳定性检测（等待写入/解压完成） ==========
+
+    /// <summary>轮询间隔（毫秒）</summary>
+    private const int StablePollIntervalMs = 500;
+
+    /// <summary>需要连续多少次快照一致才判定为稳定</summary>
+    private const int RequiredStableChecks = 2;
+
+    /// <summary>最长等待时间（毫秒），防止无限等待；超时后尽力放行</summary>
+    private const int MaxStableWaitMs = 10 * 60 * 1000;
+
+    /// <summary>
+    /// 等待项真正稳定（写入/解压完成）后返回 true。
+    /// 文件夹：递归内容（文件数 + 总大小 + 最新修改时间）在连续检测中保持不变。
+    /// 文件：可以独占打开（未被其他进程占用写入）。
+    /// </summary>
+    private bool WaitUntilStable(string path, bool isDir)
+    {
+        var start = Environment.TickCount64;
+        int stableCount = 0;
+        (int count, long size, long ticks) last = (-1, -1, -1);
+
+        while (Environment.TickCount64 - start < MaxStableWaitMs)
         {
-            Logger.Error($"就绪处理异常: {path}", ex);
+            try
+            {
+                if (isDir)
+                {
+                    if (!Directory.Exists(path)) return false;
+                    var snapshot = GetFolderSnapshot(path);
+                    if (snapshot == last)
+                    {
+                        if (++stableCount >= RequiredStableChecks) return true;
+                    }
+                    else
+                    {
+                        stableCount = 0;
+                        last = snapshot;
+                    }
+                }
+                else
+                {
+                    if (!File.Exists(path)) return false;
+                    if (IsFileReady(path))
+                    {
+                        if (++stableCount >= RequiredStableChecks) return true;
+                    }
+                    else
+                    {
+                        stableCount = 0;
+                    }
+                }
+            }
+            catch
+            {
+                stableCount = 0; // 检测过程中出现异常（文件正被写入/删除），重新计数
+            }
+
+            Thread.Sleep(StablePollIntervalMs);
+        }
+
+        Logger.Warn($"稳定性检测超时，尽力放行: {Path.GetFileName(path)}");
+        return isDir ? Directory.Exists(path) : File.Exists(path);
+    }
+
+    /// <summary>
+    /// 递归统计文件夹内容快照：(文件数, 总字节数, 最新修改时间 Ticks)
+    /// </summary>
+    private static (int count, long size, long ticks) GetFolderSnapshot(string dir)
+    {
+        int count = 0;
+        long size = 0;
+        long maxTicks = 0;
+
+        foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                var fi = new FileInfo(file);
+                count++;
+                size += fi.Length;
+                var t = fi.LastWriteTimeUtc.Ticks;
+                if (t > maxTicks) maxTicks = t;
+            }
+            catch
+            {
+                // 文件可能正被写入/删除，本轮视为不稳定
+            }
+        }
+
+        return (count, size, maxTicks);
+    }
+
+    /// <summary>
+    /// 尝试以独占方式打开文件，判断是否已写入完成（未被占用）
+    /// </summary>
+    private static bool IsFileReady(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false; // 文件仍被占用（正在写入）
+        }
+        catch
+        {
+            return true; // 权限等其他异常，交由后续移动逻辑处理
         }
     }
 

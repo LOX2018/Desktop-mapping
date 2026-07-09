@@ -13,6 +13,7 @@ namespace DesktopStorageManager;
 public class TrayAppContext : ApplicationContext
 {
     private NotifyIcon _notifyIcon = null!;
+    private ToolStripMenuItem _enableItem = null!;
     private readonly DesktopWatcher _watcher;
     private readonly OperationService _operationService;
     private readonly ConfigManager _configManager;
@@ -64,13 +65,13 @@ public class TrayAppContext : ApplicationContext
         contextMenu.Items.Add("设置", null, OnSettingsClick);
         contextMenu.Items.Add(new ToolStripSeparator());
 
-        var enableItem = new ToolStripMenuItem("启用自动归档")
+        _enableItem = new ToolStripMenuItem("启用自动归档")
         {
             Checked = _config.IsEnabled,
             CheckOnClick = true
         };
-        enableItem.Click += OnToggleEnabled;
-        contextMenu.Items.Add(enableItem);
+        _enableItem.Click += OnToggleEnabled;
+        contextMenu.Items.Add(_enableItem);
 
         contextMenu.Items.Add(new ToolStripSeparator());
         contextMenu.Items.Add("退出", null, OnExitClick);
@@ -157,8 +158,8 @@ public class TrayAppContext : ApplicationContext
 
     private void UpdateTrayMenuChecked()
     {
-        if (_notifyIcon.ContextMenuStrip?.Items[2] is ToolStripMenuItem item)
-            item.Checked = _config.IsEnabled;
+        // 直接引用"启用自动归档"菜单项，避免依赖脆弱的数字索引
+        _enableItem.Checked = _config.IsEnabled;
     }
 
     private void OnExitClick(object? sender, EventArgs e)
@@ -187,15 +188,16 @@ public class TrayAppContext : ApplicationContext
 
         if (result != DialogResult.Yes) return;
 
-        // 显示进度对话框（不使用 using，让对话框自己控制生命周期）
+        // 显示进度对话框（Show 模式下不会自动释放，设为关闭即释放避免资源泄漏）
         var progressDialog = new UI.ProgressDialog();
         progressDialog.Show();
+        progressDialog.FormClosed += (_, _) => progressDialog.Dispose();
 
         // 获取桌面路径
         var desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
 
-        // 订阅进度事件
-        _operationService.BatchProgress += (currentItem, completed, total, message) =>
+        // 订阅进度事件（保存引用以便完成后取消订阅，避免累积泄漏）
+        Action<string, int, int, string> progressHandler = (currentItem, completed, total, message) =>
         {
             try
             {
@@ -206,6 +208,7 @@ public class TrayAppContext : ApplicationContext
                 // 对话框已关闭，忽略后续更新
             }
         };
+        _operationService.BatchProgress += progressHandler;
 
         // 操作完成后取消订阅并关闭对话框
         Action<string, bool>? completionHandler = null;
@@ -221,8 +224,9 @@ public class TrayAppContext : ApplicationContext
             }
             finally
             {
-                // 取消订阅避免内存泄漏
+                // 取消订阅避免内存泄漏（进度与完成事件都要解除）
                 _operationService.OperationCompleted -= completionHandler;
+                _operationService.BatchProgress -= progressHandler;
             }
         };
         _operationService.OperationCompleted += completionHandler;

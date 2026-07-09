@@ -44,10 +44,10 @@ public class OperationService
             return;
         }
 
-        // 防重复
+        // 防重复（使用完整路径，避免不同目录下同名文件互相阻塞）
         lock (_lock)
         {
-            if (!_processing.Add(name)) return;
+            if (!_processing.Add(itemPath)) return;
         }
 
         try
@@ -58,11 +58,20 @@ public class OperationService
                 return;
             }
 
+            // 目标目录不存在则自动创建（与批量搬家、README 承诺保持一致）
             if (!Directory.Exists(targetPath))
             {
-                Logger.Error($"目标路径不存在: {targetPath}");
-                OperationCompleted?.Invoke($"目标路径不存在: {targetPath}", false);
-                return;
+                try
+                {
+                    Directory.CreateDirectory(targetPath);
+                    Logger.Info($"目标路径不存在，已自动创建: {targetPath}");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"目标路径创建失败: {targetPath}", ex);
+                    OperationCompleted?.Invoke($"目标路径创建失败: {targetPath}", false);
+                    return;
+                }
             }
 
             // 执行移动
@@ -100,7 +109,7 @@ public class OperationService
         }
         finally
         {
-            lock (_lock) { _processing.Remove(name); }
+            lock (_lock) { _processing.Remove(itemPath); }
         }
     }
 
@@ -111,26 +120,22 @@ public class OperationService
     public void MoveAllDesktopItems(AppConfig config, string desktopPath)
     {
         var items = new List<(string Path, bool IsDirectory)>();
-        
-        // 获取所有已配置的目标路径类型
-        var configuredTypes = config.TypePaths
-            .Where(kvp => !string.IsNullOrWhiteSpace(kvp.Value))
-            .Select(kvp => kvp.Key.ToLowerInvariant())
-            .ToHashSet();
 
-        if (configuredTypes.Count == 0)
+        // 未配置任何目标路径（含默认路径）时直接返回
+        if (!config.HasAnyTarget())
         {
             OperationCompleted?.Invoke("未配置任何目标路径，请先在设置中添加", false);
             return;
         }
 
-        Logger.Info($"一键搬家：已配置类型 {configuredTypes.Count} 个: [{string.Join(", ", configuredTypes)}]");
-        
-        // 扫描桌面所有项，只收集已配置类型的文件
+        Logger.Info($"一键搬家：默认路径={(string.IsNullOrWhiteSpace(config.DefaultPath) ? "无" : config.DefaultPath)}，单独配置类型 {config.TypePaths.Count(k => !string.IsNullOrWhiteSpace(k.Value))} 个");
+
+        // 扫描桌面所有项，收集能解析到目标路径的文件/文件夹
+        // 与实时归档保持一致：优先用类型单独路径，否则回退到 DefaultPath
         try
         {
-            // 如果配置了 folder，则处理文件夹
-            if (configuredTypes.Contains("folder"))
+            // 文件夹：能解析到 folder 的目标路径（单独配置或默认路径）时纳入
+            if (config.GetTargetPath("folder") != null)
             {
                 foreach (var dir in Directory.GetDirectories(desktopPath))
                 {
@@ -140,26 +145,23 @@ public class OperationService
                 }
             }
 
-            // 处理文件：只添加扩展名在配置列表中的文件
+            // 文件：能解析到目标路径（类型单独路径或默认路径）时纳入
             foreach (var file in Directory.GetFiles(desktopPath))
             {
                 var name = Path.GetFileName(file);
-                
-                // 跳过排除列表
-                if (config.IsExcluded(name))
+                var ext = Path.GetExtension(file).ToLowerInvariant();
+
+                // 跳过排除扩展名
+                if (config.IsExcluded(ext))
                     continue;
 
-                // 获取文件扩展名
-                var ext = Path.GetExtension(file).ToLowerInvariant();
-                
-                // 只处理配置了目标路径的类型
-                if (configuredTypes.Contains(ext))
+                if (config.GetTargetPath(ext) != null)
                 {
                     items.Add((file, false));
                 }
                 else
                 {
-                    Logger.Info($"跳过未配置类型的文件: {name} (类型: {ext})");
+                    Logger.Info($"跳过未配置目标路径的文件: {name} (类型: {ext})");
                 }
             }
         }
