@@ -60,8 +60,8 @@ public class DesktopWatcher : IDisposable
     // 已处理完成的路径
     private readonly HashSet<string> _processedPaths = new();
 
-    // 快捷方式路径 → 目标路径缓存（用于删除同步）
-    private readonly Dictionary<string, string> _shortcutTargetCache = new(StringComparer.OrdinalIgnoreCase);
+    // 快捷方式路径 → 目标路径 的持久化索引（落盘到 AppData，重启后仍有效）
+    private readonly ShortcutIndexStore _shortcutStore = new();
 
     // 排除的扩展名列表
     private HashSet<string> _excludedExtensions = new(StringComparer.OrdinalIgnoreCase);
@@ -129,6 +129,14 @@ public class DesktopWatcher : IDisposable
             // 安装键盘钩子（监听 Enter 键）
             InstallKeyboardHook();
 
+            // 加载持久化索引。若是首次运行（磁盘上尚无索引文件），
+            // 则扫描桌面已有的归档快捷方式做一次迁移写入索引；
+            // 之后重启都直接读 JSON，不再扫描桌面。
+            bool hadStore = _shortcutStore.HasPersistedStore();
+            _shortcutStore.Load();
+            if (!hadStore)
+                ReconcileShortcutIndex();
+
             Logger.Info("桌面监听已启动（含键盘钩子）");
         }
         catch (Exception ex)
@@ -158,7 +166,7 @@ public class DesktopWatcher : IDisposable
             _pendingReady.Clear();
             _trackedDefaultItems.Clear();
             _processedPaths.Clear();
-            _shortcutTargetCache.Clear();
+            // 注意：不清除 _shortcutStore，它是持久化索引，需跨重启保留
         }
         Logger.Info("桌面监听已停止");
     }
@@ -370,6 +378,17 @@ public class DesktopWatcher : IDisposable
     {
         try
         {
+            // 归档快捷方式被重命名：同步更新索引键（旧路径 -> 新路径），
+            // 否则之后删除该快捷方式会因索引键不匹配而无法联动删除目标文件。
+            if (e.OldFullPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                e.FullPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                _shortcutStore.TryGet(e.OldFullPath, out var tgt) && !string.IsNullOrWhiteSpace(tgt))
+            {
+                _shortcutStore.Remove(e.OldFullPath);
+                _shortcutStore.Add(e.FullPath, tgt);
+                Logger.Info($"归档快捷方式已重命名，索引同步: {Path.GetFileName(e.OldFullPath)} -> {Path.GetFileName(e.FullPath)}");
+            }
+
             if (IsExcluded(e.FullPath))
             {
                 lock (_lock)
@@ -440,7 +459,44 @@ public class DesktopWatcher : IDisposable
     }
 
     /// <summary>
-    /// 缓存快捷方式的目标路径
+    /// 仅对“磁盘上存在、但索引中缺失”的归档快捷方式做一次性迁移写入索引。
+    /// 用于首次运行（或索引文件被清空）时把旧版已存在的归档快捷方式纳入持久化索引。
+    /// 日常重启因索引已存在而跳过本方法，不再扫描桌面。
+    /// </summary>
+    private void ReconcileShortcutIndex()
+    {
+        try
+        {
+            if (!Directory.Exists(_desktopPath))
+            {
+                Logger.Warn($"桌面目录不存在，跳过快捷方式索引迁移: {_desktopPath}");
+                return;
+            }
+
+            int added = 0, skipped = 0;
+            foreach (var lnk in Directory.EnumerateFiles(_desktopPath, "*.lnk", SearchOption.TopDirectoryOnly))
+            {
+                if (_shortcutStore.ContainsKey(lnk))
+                {
+                    skipped++;
+                    continue;
+                }
+                CacheShortcutTarget(lnk);
+                // CacheShortcutTarget 命中归档项会写入索引，这里用前后计数判断
+                // 简化：直接统计（非归档项不会写入，skip 计数在 CacheShortcutTarget 内日志体现）
+                if (_shortcutStore.ContainsKey(lnk)) added++;
+                else skipped++;
+            }
+            Logger.Info($"快捷方式索引迁移完成：新增 {added} 个，忽略 {skipped} 个");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("快捷方式索引迁移失败", ex);
+        }
+    }
+
+    /// <summary>
+    /// 读取快捷方式目标路径并写入持久化索引（仅归档快捷方式）
     /// </summary>
     private void CacheShortcutTarget(string shortcutPath)
     {
@@ -458,7 +514,7 @@ public class DesktopWatcher : IDisposable
             Marshal.ReleaseComObject(shortcut);
             Marshal.ReleaseComObject(shellObj);
 
-            // 仅缓存本程序创建的归档快捷方式（Description 含标记），
+            // 仅登记本程序创建的归档快捷方式（Description 含标记），
             // 避免用户手动放置的其它快捷方式在被删除时误删其指向的源文件。
             if (!description.Contains(Services.ShortcutCreator.ShortcutMarker))
             {
@@ -468,16 +524,13 @@ public class DesktopWatcher : IDisposable
 
             if (!string.IsNullOrWhiteSpace(target))
             {
-                lock (_lock)
-                {
-                    _shortcutTargetCache[shortcutPath] = target;
-                }
-                Logger.Info($"缓存归档快捷方式目标: {Path.GetFileName(shortcutPath)} -> {target}");
+                _shortcutStore.Add(shortcutPath, target);
+                Logger.Info($"登记归档快捷方式目标: {Path.GetFileName(shortcutPath)} -> {target}");
             }
         }
         catch (Exception ex)
         {
-            Logger.Error($"缓存快捷方式目标失败: {shortcutPath}", ex);
+            Logger.Error($"登记快捷方式目标失败: {shortcutPath}", ex);
         }
     }
 
@@ -486,19 +539,14 @@ public class DesktopWatcher : IDisposable
     /// </summary>
     private void HandleShortcutDeleted(string shortcutPath)
     {
-        string? targetPath;
-        lock (_lock)
+        if (!_shortcutStore.TryGet(shortcutPath, out var targetPath) || string.IsNullOrWhiteSpace(targetPath))
         {
-            _shortcutTargetCache.TryGetValue(shortcutPath, out var cached);
-            targetPath = cached;
-            _shortcutTargetCache.Remove(shortcutPath);
-        }
-
-        if (string.IsNullOrWhiteSpace(targetPath))
-        {
-            Logger.Info($"快捷方式已删除，缓存中无目标路径: {Path.GetFileName(shortcutPath)}");
+            Logger.Info($"快捷方式已删除，索引中无目标路径: {Path.GetFileName(shortcutPath)}");
             return;
         }
+
+        // 一经确认是归档快捷方式，立即从索引移除，避免重复处理或残留
+        _shortcutStore.Remove(shortcutPath);
 
         try
         {

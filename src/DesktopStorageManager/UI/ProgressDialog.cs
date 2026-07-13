@@ -1,9 +1,9 @@
 namespace DesktopStorageManager.UI;
 
 /// <summary>
-/// 批量操作进度对话框
+/// 批量操作进度对话框（统一手写主题风格，标准 WinForms 控件）。
 /// </summary>
-public partial class ProgressDialog : Form
+public class ProgressDialog : Form
 {
     private readonly Label _lblStatus;
     private readonly ProgressBar _progressBar;
@@ -12,41 +12,41 @@ public partial class ProgressDialog : Form
 
     public ProgressDialog()
     {
+        Theme.Apply(this);
         Text = "桌面搬家进度";
-        Size = new Size(400, 180);
+        Size = new Size(420, 190);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         TopMost = true;
 
-        // 状态标签
         _lblStatus = new Label
         {
             Text = "准备中...",
             AutoSize = true,
-            Location = new Point(20, 20),
-            Font = new Font(Font.FontFamily, 10F, FontStyle.Bold)
+            Location = new Point(24, 22),
+            Font = Theme.FontSection,
+            ForeColor = Theme.Text
         };
 
-        // 进度条
         _progressBar = new ProgressBar
         {
-            Location = new Point(20, 50),
-            Size = new Size(340, 25),
+            Location = new Point(24, 56),
+            Size = new Size(372, 22),
             Minimum = 0,
             Maximum = 100,
             Value = 0,
             Style = ProgressBarStyle.Continuous
         };
 
-        // 详细信息标签
         _lblDetail = new Label
         {
             Text = "",
             AutoSize = true,
-            Location = new Point(20, 85),
-            ForeColor = Color.Gray
+            Location = new Point(24, 92),
+            Font = Theme.FontSubtitle,
+            ForeColor = Theme.TextTertiary
         };
 
         Controls.Add(_lblStatus);
@@ -54,9 +54,6 @@ public partial class ProgressDialog : Form
         Controls.Add(_lblDetail);
     }
 
-    /// <summary>
-    /// 更新进度
-    /// </summary>
     public void UpdateProgress(string currentItem, int completed, int total, string message)
     {
         if (InvokeRequired)
@@ -71,9 +68,6 @@ public partial class ProgressDialog : Form
         _lblDetail.Text = $"当前项: {currentItem}";
     }
 
-    /// <summary>
-    /// 完成操作
-    /// </summary>
     public void Complete(string finalMessage, bool success)
     {
         if (InvokeRequired)
@@ -85,11 +79,10 @@ public partial class ProgressDialog : Form
         _completed = true;
         _progressBar.Value = 100;
         _lblStatus.Text = finalMessage;
-        _lblStatus.ForeColor = success ? Color.Green : Color.Red;
+        _lblStatus.ForeColor = success ? Theme.Success : Theme.Danger;
         _lblDetail.Text = "";
-        
-        // 2秒后自动关闭
-        Task.Delay(2000).ContinueWith(_ => 
+
+        Task.Delay(2000).ContinueWith(_ =>
         {
             if (!_completed) return;
             if (InvokeRequired)

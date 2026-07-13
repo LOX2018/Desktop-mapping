@@ -57,14 +57,13 @@ public class ConfigManager
     /// <summary>
     /// 保存配置到文件
     /// </summary>
-    public void Save(AppConfig config)
+    public static void Save(AppConfig config)
     {
         try
         {
-            Directory.CreateDirectory(ConfigDir);
             var json = JsonSerializer.Serialize(config, JsonOptions);
-            File.WriteAllText(ConfigPath, json);
-            Logger.Info($"配置保存成功: {ConfigPath}");
+            AtomicFileWriter.WriteAllText(ConfigPath, json);
+            Logger.Info($"配置保存成功（原子写）: {ConfigPath}");
         }
         catch (Exception ex)
         {
@@ -93,7 +92,7 @@ public class ConfigManager
     /// <summary>
     /// 从旧版配置迁移到新格式
     /// </summary>
-    private AppConfig MigrateFromOld(string json)
+    private static AppConfig MigrateFromOld(string json)
     {
         try
         {
