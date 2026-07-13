@@ -60,8 +60,29 @@ public class DesktopWatcher : IDisposable
     // 已处理完成的路径
     private readonly HashSet<string> _processedPaths = new();
 
-    // 快捷方式路径 → 目标路径缓存（用于删除同步）
-    private readonly Dictionary<string, string> _shortcutTargetCache = new(StringComparer.OrdinalIgnoreCase);
+    // 快捷方式路径 → 目标路径 的持久化索引（落盘到 AppData，重启后仍有效）
+    private readonly ShortcutIndexStore _shortcutStore = new();
+
+    // 联动删除失败但目标仍残留的待重试队列（快捷方式名, 目标路径）。
+    // 用于应对“目标被占用导致首次删除失败”的场景：放入队列后由后台定时重试，
+    // 待占用释放即可自动清理，避免索引丢失后目标变成永久残留。
+    private readonly List<(string ShortcutName, string TargetPath)> _pendingCleanup = new();
+    private System.Threading.Timer? _cleanupRetryTimer;
+    private readonly object _cleanupLock = new();
+
+    /// <summary>后台重试清理残留目标的间隔（毫秒）</summary>
+    private const int CleanupRetryIntervalMs = 15000;
+
+    // 快捷方式“疑似被删除”的延迟确认队列（快捷方式路径 → 计时器）。
+    // lnk 从桌面消失后不立即联动删除，而是延迟确认它是“进了回收站（真删除）”
+    // 还是“被移动/剪切到别处（不该删）”，避免把移动误判为删除而删掉真实数据。
+    private readonly Dictionary<string, System.Timers.Timer> _pendingDeletion = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>lnk 消失后延迟确认删除意图的等待时间（毫秒），给回收站落盘留出时间。</summary>
+    private const int DeletionConfirmDelayMs = 1500;
+
+    /// <summary>判定“最近删除进回收站”的时间窗口。</summary>
+    private static readonly TimeSpan RecycleLookbackWindow = TimeSpan.FromMinutes(3);
 
     // 排除的扩展名列表
     private HashSet<string> _excludedExtensions = new(StringComparer.OrdinalIgnoreCase);
@@ -82,9 +103,15 @@ public class DesktopWatcher : IDisposable
     public event Action<string, bool>? ItemReady;
 
     /// <summary>
-    /// 当快捷方式被删除且目标文件已清理时触发。参数：(快捷方式名, 是否成功)
+    /// 当快捷方式被删除且目标文件已清理时触发。参数：(快捷方式名, 是否成功, 失败原因；成功时为 null)
     /// </summary>
-    public event Action<string, bool>? ShortcutCleanupCompleted;
+    public event Action<string, bool, string?>? ShortcutCleanupCompleted;
+
+    /// <summary>
+    /// 启动反向对账发现“离线缺失的快捷方式”（程序未运行时被删除/移走）时触发。参数：缺失数量。
+    /// 用于提醒用户：这些联动目标仍留在磁盘，需确认是否清理（避免误删被移走的真实数据）。
+    /// </summary>
+    public event Action<int>? StaleShortcutsDetected;
 
     public DesktopWatcher()
     {
@@ -129,6 +156,18 @@ public class DesktopWatcher : IDisposable
             // 安装键盘钩子（监听 Enter 键）
             InstallKeyboardHook();
 
+            // 加载持久化索引。若是首次运行（磁盘上尚无索引文件），
+            // 则扫描桌面已有的归档快捷方式做一次迁移写入索引；
+            // 之后重启都直接读 JSON，不再扫描桌面。
+            bool hadStore = _shortcutStore.HasPersistedStore();
+            _shortcutStore.Load();
+            if (!hadStore)
+                ReconcileShortcutIndex();
+
+            // 启动反向对账（每一次启动都执行）：检测“程序未运行时被删除/移走”的快捷方式，
+            // 标记其索引条目为离线缺失，供用户在联动记录页确认清理。这是修复“陈旧记录残留”的关键。
+            ReconcileStaleEntries();
+
             Logger.Info("桌面监听已启动（含键盘钩子）");
         }
         catch (Exception ex)
@@ -156,9 +195,19 @@ public class DesktopWatcher : IDisposable
         {
             foreach (var t in _pendingReady.Values) { t.Stop(); t.Dispose(); }
             _pendingReady.Clear();
+            foreach (var t in _pendingDeletion.Values) { t.Stop(); t.Dispose(); }
+            _pendingDeletion.Clear();
             _trackedDefaultItems.Clear();
             _processedPaths.Clear();
-            _shortcutTargetCache.Clear();
+            // 注意：不清除 _shortcutStore，它是持久化索引，需跨重启保留
+        }
+
+        // 停止残留目标重试计时器
+        if (_cleanupRetryTimer != null)
+        {
+            _cleanupRetryTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            _cleanupRetryTimer.Dispose();
+            _cleanupRetryTimer = null;
         }
         Logger.Info("桌面监听已停止");
     }
@@ -370,6 +419,17 @@ public class DesktopWatcher : IDisposable
     {
         try
         {
+            // 归档快捷方式被重命名：同步更新索引键（旧路径 -> 新路径），
+            // 否则之后删除该快捷方式会因索引键不匹配而无法联动删除目标文件。
+            if (e.OldFullPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                e.FullPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                _shortcutStore.TryGet(e.OldFullPath, out var tgt) && !string.IsNullOrWhiteSpace(tgt))
+            {
+                _shortcutStore.Remove(e.OldFullPath);
+                _shortcutStore.Add(e.FullPath, tgt);
+                Logger.Info($"归档快捷方式已重命名，索引同步: {Path.GetFileName(e.OldFullPath)} -> {Path.GetFileName(e.FullPath)}");
+            }
+
             if (IsExcluded(e.FullPath))
             {
                 lock (_lock)
@@ -427,10 +487,12 @@ public class DesktopWatcher : IDisposable
                 }
             }
 
-            // 如果是 .lnk 文件被删除，从缓存读取目标路径并同步删除
+            // 如果是 .lnk 文件从桌面消失：不立即删目标。
+            // 因为“移动/剪切到别处”与“删除”对被监控目录而言都是 Deleted 事件，
+            // 无法直接区分。改为延迟确认（判断是否进了回收站）后再决定是否联动删除。
             if (e.FullPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
             {
-                HandleShortcutDeleted(e.FullPath);
+                ScheduleShortcutDeletionCheck(e.FullPath);
             }
         }
         catch (Exception ex)
@@ -440,7 +502,147 @@ public class DesktopWatcher : IDisposable
     }
 
     /// <summary>
-    /// 缓存快捷方式的目标路径
+    /// 安排对“疑似被删除的快捷方式”做延迟确认。等待极短时间让回收站落盘后，
+    /// 再判断这是真正的删除（进回收站）还是移动/剪切（未进回收站）。
+    /// </summary>
+    private void ScheduleShortcutDeletionCheck(string shortcutPath)
+    {
+        // 索引里没有这条记录说明不是归档快捷方式，无需处理
+        if (!_shortcutStore.TryGet(shortcutPath, out _)) return;
+
+        lock (_lock)
+        {
+            if (_pendingDeletion.TryGetValue(shortcutPath, out var existing))
+            {
+                existing.Stop();
+                existing.Dispose();
+                _pendingDeletion.Remove(shortcutPath);
+            }
+
+            var timer = new System.Timers.Timer(DeletionConfirmDelayMs) { AutoReset = false };
+            timer.Elapsed += (_, _) => ConfirmShortcutDeletion(shortcutPath);
+            _pendingDeletion[shortcutPath] = timer;
+            timer.Start();
+        }
+    }
+
+    /// <summary>
+    /// 延迟到期后确认快捷方式的去向：
+    ///   1) lnk 又回到原位（撤销/刷新）→ 放弃，不删；
+    ///   2) lnk 已进回收站（最近删除）→ 真删除 → 执行联动删除目标；
+    ///   3) 既不在原位也不在回收站 → 判定为被移动/剪切（或永久删除）→ 保守保留目标数据，不删。
+    /// </summary>
+    private void ConfirmShortcutDeletion(string shortcutPath)
+    {
+        lock (_lock)
+        {
+            if (_pendingDeletion.Remove(shortcutPath, out var timer))
+            {
+                timer.Stop();
+                timer.Dispose();
+            }
+        }
+
+        try
+        {
+            // 1) 快捷方式又回到原位置：说明并非删除（可能是刷新/移动被撤销）
+            if (File.Exists(shortcutPath))
+            {
+                Logger.Info($"快捷方式仍在原位，取消联动删除: {Path.GetFileName(shortcutPath)}");
+                return;
+            }
+
+            // 2) 精确判断该 lnk 是否被删除进了回收站
+            if (RecycleBinHelper.WasRecentlyRecycled(shortcutPath, RecycleLookbackWindow))
+            {
+                Logger.Info($"快捷方式已进回收站，判定为删除，执行联动删除: {Path.GetFileName(shortcutPath)}");
+                HandleShortcutDeleted(shortcutPath);
+                return;
+            }
+
+            // 3) 未进回收站：判定为被移动/剪切到别处（或永久删除），保守不删，保留真实数据
+            Logger.Warn($"快捷方式已离开桌面但未进回收站，判定为移动而非删除，保留联动目标: {Path.GetFileName(shortcutPath)}");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"确认快捷方式删除意图失败: {shortcutPath}", ex);
+        }
+    }
+
+    /// <summary>
+    /// 仅对“磁盘上存在、但索引中缺失”的归档快捷方式做一次性迁移写入索引。
+    /// 用于首次运行（或索引文件被清空）时把旧版已存在的归档快捷方式纳入持久化索引。
+    /// 日常重启因索引已存在而跳过本方法，不再扫描桌面。
+    /// </summary>
+    private void ReconcileShortcutIndex()
+    {
+        try
+        {
+            if (!Directory.Exists(_desktopPath))
+            {
+                Logger.Warn($"桌面目录不存在，跳过快捷方式索引迁移: {_desktopPath}");
+                return;
+            }
+
+            int added = 0, skipped = 0;
+            foreach (var lnk in Directory.EnumerateFiles(_desktopPath, "*.lnk", SearchOption.TopDirectoryOnly))
+            {
+                if (_shortcutStore.ContainsKey(lnk))
+                {
+                    skipped++;
+                    continue;
+                }
+                CacheShortcutTarget(lnk);
+                // CacheShortcutTarget 命中归档项会写入索引，这里用前后计数判断
+                // 简化：直接统计（非归档项不会写入，skip 计数在 CacheShortcutTarget 内日志体现）
+                if (_shortcutStore.ContainsKey(lnk)) added++;
+                else skipped++;
+            }
+            Logger.Info($"快捷方式索引迁移完成：新增 {added} 个，忽略 {skipped} 个");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("快捷方式索引迁移失败", ex);
+        }
+    }
+
+    /// <summary>
+    /// 启动反向对账：检测“索引中有记录、但桌面已不存在该快捷方式”的条目（即程序未运行时被删除/移走）。
+    /// 这类离线删除无法被 FileSystemWatcher 捕获，重启若不处理会导致目标永久残留且无任何提示。
+    /// 处理方式：仅打标记（ShortcutMissing=true），不自动删除目标——因为 lnk 也可能是“被移到别处”，
+    /// 无脑删除会误删真实数据；真正的清理交由用户在联动记录页“确认清理”。
+    /// </summary>
+    private void ReconcileStaleEntries()
+    {
+        try
+        {
+            var entries = _shortcutStore.GetEntries();
+            int missing = 0;
+            foreach (var r in entries)
+            {
+                bool lnkExists = File.Exists(r.ShortcutPath);
+                _shortcutStore.SetShortcutMissing(r.ShortcutPath, !lnkExists);
+                if (!lnkExists) missing++;
+            }
+
+            if (missing > 0)
+            {
+                Logger.Warn($"启动反向对账：发现 {missing} 个归档快捷方式离线缺失（可能已删除/移走），已标记待用户确认清理");
+                StaleShortcutsDetected?.Invoke(missing);
+            }
+            else
+            {
+                Logger.Info("启动反向对账：所有归档快捷方式均存在，无离线缺失");
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("启动反向对账失败", ex);
+        }
+    }
+
+    /// <summary>
+    /// 读取快捷方式目标路径并写入持久化索引（仅归档快捷方式）
     /// </summary>
     private void CacheShortcutTarget(string shortcutPath)
     {
@@ -458,7 +660,7 @@ public class DesktopWatcher : IDisposable
             Marshal.ReleaseComObject(shortcut);
             Marshal.ReleaseComObject(shellObj);
 
-            // 仅缓存本程序创建的归档快捷方式（Description 含标记），
+            // 仅登记本程序创建的归档快捷方式（Description 含标记），
             // 避免用户手动放置的其它快捷方式在被删除时误删其指向的源文件。
             if (!description.Contains(Services.ShortcutCreator.ShortcutMarker))
             {
@@ -468,16 +670,13 @@ public class DesktopWatcher : IDisposable
 
             if (!string.IsNullOrWhiteSpace(target))
             {
-                lock (_lock)
-                {
-                    _shortcutTargetCache[shortcutPath] = target;
-                }
-                Logger.Info($"缓存归档快捷方式目标: {Path.GetFileName(shortcutPath)} -> {target}");
+                _shortcutStore.Add(shortcutPath, target);
+                Logger.Info($"登记归档快捷方式目标: {Path.GetFileName(shortcutPath)} -> {target}");
             }
         }
         catch (Exception ex)
         {
-            Logger.Error($"缓存快捷方式目标失败: {shortcutPath}", ex);
+            Logger.Error($"登记快捷方式目标失败: {shortcutPath}", ex);
         }
     }
 
@@ -486,47 +685,145 @@ public class DesktopWatcher : IDisposable
     /// </summary>
     private void HandleShortcutDeleted(string shortcutPath)
     {
-        string? targetPath;
-        lock (_lock)
+        if (!_shortcutStore.TryGet(shortcutPath, out var targetPath) || string.IsNullOrWhiteSpace(targetPath))
         {
-            _shortcutTargetCache.TryGetValue(shortcutPath, out var cached);
-            targetPath = cached;
-            _shortcutTargetCache.Remove(shortcutPath);
-        }
-
-        if (string.IsNullOrWhiteSpace(targetPath))
-        {
-            Logger.Info($"快捷方式已删除，缓存中无目标路径: {Path.GetFileName(shortcutPath)}");
+            Logger.Info($"快捷方式已删除，索引中无目标路径: {Path.GetFileName(shortcutPath)}");
             return;
         }
+
+        // 注意：索引仅在“删除成功”时才移除（见下方成功分支），
+        // 避免删除失败（如目标被占用）时索引丢失、目标变成永久残留且再也无法自动清理。
 
         try
         {
             if (!File.Exists(targetPath) && !Directory.Exists(targetPath))
             {
-                Logger.Info($"快捷方式已删除，目标已不存在: {targetPath}");
+                Logger.Info($"快捷方式已删除，目标已不存在，清理索引: {targetPath}");
+                _shortcutStore.Remove(shortcutPath);
                 return;
             }
 
-            if (Directory.Exists(targetPath))
+            var (ok, error) = DeleteTargetWithRetry(targetPath);
+            if (ok)
             {
-                Directory.Delete(targetPath, true);
-                Logger.Info($"已同步删除目标文件夹: {targetPath}");
+                _shortcutStore.Remove(shortcutPath);
+                Logger.Info($"已同步删除目标: {targetPath}");
+                ShortcutCleanupCompleted?.Invoke(Path.GetFileName(shortcutPath), true, null);
             }
             else
             {
-                File.Delete(targetPath);
-                Logger.Info($"已同步删除目标文件: {targetPath}");
+                Logger.Error($"同步删除目标失败: {shortcutPath} -> {targetPath}: {error}");
+                // 删除失败：把残留目标加入后台重试队列，待占用释放后自动清理；
+                // 索引暂不移除（lnk 已删，索引条目不会再触发，但保留以便对账）。
+                EnqueuePendingCleanup(Path.GetFileName(shortcutPath), targetPath);
+                ShortcutCleanupCompleted?.Invoke(Path.GetFileName(shortcutPath), false, error);
             }
-
-            ShortcutCleanupCompleted?.Invoke(Path.GetFileName(shortcutPath), true);
         }
         catch (Exception ex)
         {
             Logger.Error($"同步删除目标失败: {shortcutPath}", ex);
-            ShortcutCleanupCompleted?.Invoke(Path.GetFileName(shortcutPath), false);
+            EnqueuePendingCleanup(Path.GetFileName(shortcutPath), targetPath);
+            ShortcutCleanupCompleted?.Invoke(Path.GetFileName(shortcutPath), false, ex.Message);
         }
     }
+
+    /// <summary>
+    /// 将删除失败的目标加入后台重试队列，并启动定时重试计时器。
+    /// </summary>
+    private void EnqueuePendingCleanup(string shortcutName, string targetPath)
+    {
+        lock (_cleanupLock)
+        {
+            if (_pendingCleanup.Exists(x => x.TargetPath == targetPath)) return;
+            _pendingCleanup.Add((shortcutName, targetPath));
+            Logger.Info($"已将目标加入待清理队列（共 {_pendingCleanup.Count} 项）: {targetPath}");
+            EnsureCleanupTimerStarted();
+        }
+    }
+
+    private void EnsureCleanupTimerStarted()
+    {
+        if (_cleanupRetryTimer == null)
+        {
+            _cleanupRetryTimer = new System.Threading.Timer(_ => RetryPendingCleanup(), null, 0, CleanupRetryIntervalMs);
+        }
+        else
+        {
+            // 已在运行，立即触发一次（无需等待下一个周期）
+            _cleanupRetryTimer.Change(0, CleanupRetryIntervalMs);
+        }
+    }
+
+    /// <summary>
+    /// 后台线程定期尝试清理“删除失败”的残留目标（如被其它进程占用时）。
+    /// 占用释放后即可自动删除成功，无需用户手动干预。
+    /// </summary>
+    private void RetryPendingCleanup()
+    {
+        List<(string ShortcutName, string TargetPath)> batch;
+        lock (_cleanupLock)
+        {
+            if (_pendingCleanup.Count == 0)
+            {
+                _cleanupRetryTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                return;
+            }
+            batch = new List<(string, string)>(_pendingCleanup);
+        }
+
+        foreach (var item in batch)
+        {
+            Logger.Info($"尝试清理残留目标（后台重试）: {item.TargetPath}");
+            var (ok, error) = DeleteTargetWithRetry(item.TargetPath);
+            if (ok)
+            {
+                lock (_cleanupLock)
+                {
+                    _pendingCleanup.RemoveAll(x => x.TargetPath == item.TargetPath);
+                }
+                // lnk 已不存在，仅清理残留目标，触发成功通知（气泡提示“已自动清理”）
+                Logger.Info($"后台重试成功，已清理残留目标: {item.TargetPath}");
+                ShortcutCleanupCompleted?.Invoke(item.ShortcutName, true, null);
+            }
+            else
+            {
+                Logger.Warn($"后台重试仍失败，将继续等待: {item.TargetPath} - {error}");
+            }
+        }
+
+        lock (_cleanupLock)
+        {
+            if (_pendingCleanup.Count == 0)
+                _cleanupRetryTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+    }
+
+    /// <summary>当前待后台重试清理的残留目标数量（供 UI 展示）</summary>
+    public int PendingCleanupCount
+    {
+        get { lock (_cleanupLock) return _pendingCleanup.Count; }
+    }
+
+    /// <summary>
+    /// 供 UI 主动触发一次残留目标清理重试（如用户关闭占用程序后立即清理）。
+    /// </summary>
+    public void TriggerRetryCleanup()
+    {
+        Logger.Info("手动触发残留目标清理重试");
+        RetryPendingCleanup();
+    }
+
+    /// <summary>
+    /// 带重试地删除联动目标（文件或文件夹）。
+    /// 设计目标：应对两类最常见的删除失败——
+    ///   1) 目标被其它进程瞬时占用（资源管理器缩略图/预览句柄、杀软扫描等）导致的 IOException，
+    ///      通过多次重试 + 间隔等待大多可自行恢复；
+    ///   2) 文件/子目录被标记只读（尤其归档自安装包或带保护属性的文件）导致的拒绝访问，
+    ///      删除前先递归去除只读属性。
+    /// 仍失败则返回 false 并给出最后一条异常信息，供上层提示用户具体原因。
+    /// </summary>
+    private static (bool Success, string? Error) DeleteTargetWithRetry(string targetPath)
+        => TargetDeleter.TryDelete(targetPath);
 
     // ========== 防抖 ==========
 

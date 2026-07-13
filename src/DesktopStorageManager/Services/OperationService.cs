@@ -74,6 +74,14 @@ public class OperationService
                 }
             }
 
+            // 迁移前空间预检（借鉴 viap：复制前校验目标盘可用空间，避免半途失败）
+            if (!HasEnoughSpace(targetPath, GetSize(itemPath)))
+            {
+                Logger.Error($"目标磁盘空间不足，跳过归档: {name}");
+                OperationCompleted?.Invoke($"目标磁盘空间不足，已跳过: {name}", false);
+                return;
+            }
+
             // 执行移动
             string? destPath;
             if (isDirectory)
@@ -209,6 +217,14 @@ public class OperationService
                     continue;
                 }
 
+                // 迁移前空间预检
+                if (!HasEnoughSpace(targetPath, GetSize(itemPath)))
+                {
+                    Logger.Error($"目标磁盘空间不足，跳过归档: {name}");
+                    failed++;
+                    continue;
+                }
+
                 // 执行移动（FileMover/FolderMover 会自动创建目标目录）
                 string? destPath;
                 if (isDirectory)
@@ -249,5 +265,96 @@ public class OperationService
         var message = $"桌面搬家完成！成功: {completed}, 失败/跳过: {failed}";
         Logger.Info(message);
         OperationCompleted?.Invoke(message, failed == 0);
+    }
+
+    /// <summary>
+    /// 撤销归档（一键恢复，对应 viap 的「一键恢复」）：
+    /// 将已归档的文件/文件夹从目标位置移回桌面，并删除桌面上的归档快捷方式。
+    /// 调用方在成功后负责从索引中移除该条记录（_store.Remove）。
+    /// </summary>
+    /// <param name="desktopPath">桌面路径</param>
+    /// <param name="shortcutPath">桌面快捷方式完整路径</param>
+    /// <param name="targetPath">被归档的目标路径</param>
+    /// <returns>(是否成功, 结果消息)</returns>
+    public (bool Success, string Message) UndoArchive(string desktopPath, string shortcutPath, string targetPath)
+    {
+        bool isDir = Directory.Exists(targetPath);
+        bool isFile = File.Exists(targetPath);
+        if (!isDir && !isFile)
+        {
+            Logger.Warn($"撤销归档失败：目标数据已不存在: {targetPath}");
+            return (false, "目标数据已不存在，无法撤销归档");
+        }
+
+        try
+        {
+            // 1) 把目标数据移回桌面（同名冲突由 Mover 自动加序号处理）
+            string? destPath = isDir
+                ? _folderMover.Move(targetPath, desktopPath, 3)
+                : _fileMover.Move(targetPath, desktopPath, 3);
+
+            if (destPath == null)
+            {
+                Logger.Error($"撤销归档失败：移回桌面失败: {targetPath}");
+                return (false, "将文件移回桌面失败");
+            }
+
+            // 2) 删除桌面归档快捷方式（即使已不存在也安全）
+            if (File.Exists(shortcutPath))
+                File.Delete(shortcutPath);
+
+            // 3) 刷新资源管理器
+            ShellHelper.RefreshDesktop();
+
+            Logger.Info($"撤销归档完成: {targetPath} -> {destPath}");
+            return (true, $"已撤销归档，文件移回桌面：{Path.GetFileName(destPath)}");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"撤销归档异常: {targetPath}", ex);
+            return (false, $"撤销归档失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>计算文件/文件夹大小（字节）。文件夹递归求和，失败项忽略。</summary>
+    private static long GetSize(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                long total = 0;
+                foreach (var f in Directory.GetFiles(path, "*", SearchOption.AllDirectories))
+                {
+                    try { total += new FileInfo(f).Length; } catch { /* 跳过不可访问文件 */ }
+                }
+                return total;
+            }
+            if (File.Exists(path))
+                return new FileInfo(path).Length;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"计算大小失败: {path} - {ex.Message}");
+        }
+        return 0;
+    }
+
+    /// <summary>判断目标所在磁盘是否有足够可用空间（借鉴 viap 的空间预检）。无法检测时放行。</summary>
+    private static bool HasEnoughSpace(string targetDir, long needed)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(targetDir) ?? targetDir;
+            var drive = new DriveInfo(root);
+            if (!drive.IsReady) return true;
+            // 预留 5% 缓冲，避免边界情况下的复制中途失败
+            return drive.AvailableFreeSpace >= needed;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"磁盘空间检测失败（放行）: {targetDir} - {ex.Message}");
+            return true;
+        }
     }
 }

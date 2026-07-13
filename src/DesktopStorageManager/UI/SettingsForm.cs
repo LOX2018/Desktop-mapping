@@ -3,46 +3,61 @@ using Microsoft.Win32;
 
 namespace DesktopStorageManager.UI;
 
-public partial class SettingsForm : Form
+public class SettingsForm : Form
 {
     private readonly AppConfig _config;
-    private readonly ConfigManager _configManager;
     private bool _saved;
     public bool Saved => _saved;
 
-    // 类型显示名称映射（用于常见类型的友好显示）
+    /// <summary>保存并关闭时触发（内嵌模式使用）</summary>
+    public event EventHandler? SettingsSaved;
+
+    /// <summary>点击"返回主页面"按钮时触发</summary>
+    public event EventHandler? RequestReturn;
+
+    private CheckBox chkEnabled = null!;
+    private CheckBox chkAutoStart = null!;
+    private Label lblRetries = null!;
+    private NumericUpDown nudRetries = null!;
+    private DataGridView dgvPaths = null!;
+    private DataGridViewTextBoxColumn colType = null!;
+    private DataGridViewTextBoxColumn colPath = null!;
+    private Label lblDefaultPath = null!;
+    private TextBox txtDefaultPath = null!;
+    private Button btnDefaultBrowse = null!;
+    private Button btnAddType = null!;
+    private Button btnRemoveType = null!;
+    private Label lblExcludeHint = null!;
+    private FlowLayoutPanel flowExcludes = null!;
+    private Button btnAddExclude = null!;
+    private Button btnRemoveExclude = null!;
+    private Button btnSave = null!;
+    private Button btnCancel = null!;
+
+    // 内容面板引用（用于动态计算卡片宽度）
+    private Panel? _content;
+
+    // 卡片引用（用于动态调整宽度）
+    private CardPanel? _cardGeneral;
+    private CardPanel? _cardPaths;
+    private CardPanel? _cardExcludes;
+    private Panel? _buttonRow;
+
     private static readonly Dictionary<string, string> TypeDisplayNames = new()
     {
         ["folder"] = "文件夹",
-        [".docx"] = "Word 文档 (.docx)",
-        [".doc"] = "Word 文档 (.doc)",
-        [".xlsx"] = "Excel 表格 (.xlsx)",
-        [".xls"] = "Excel 表格 (.xls)",
-        [".pptx"] = "PPT 演示 (.pptx)",
-        [".ppt"] = "PPT 演示 (.ppt)",
-        [".pdf"] = "PDF 文档 (.pdf)",
-        [".txt"] = "文本文件 (.txt)",
-        [".md"] = "Markdown (.md)",
-        [".jpg"] = "图片 (.jpg)",
-        [".jpeg"] = "图片 (.jpeg)",
-        [".png"] = "图片 (.png)",
-        [".gif"] = "图片 (.gif)",
-        [".bmp"] = "图片 (.bmp)",
-        [".mp3"] = "音频 (.mp3)",
-        [".wav"] = "音频 (.wav)",
-        [".flac"] = "音频 (.flac)",
-        [".mp4"] = "视频 (.mp4)",
-        [".avi"] = "视频 (.avi)",
-        [".mkv"] = "视频 (.mkv)",
-        [".mov"] = "视频 (.mov)",
-        [".exe"] = "程序 (.exe)",
-        [".msi"] = "安装包 (.msi)",
-        [".zip"] = "压缩包 (.zip)",
-        [".rar"] = "压缩包 (.rar)",
-        [".7z"] = "压缩包 (.7z)",
+        [".docx"] = "Word 文档 (.docx)", [".doc"] = "Word 文档 (.doc)",
+        [".xlsx"] = "Excel 表格 (.xlsx)", [".xls"] = "Excel 表格 (.xls)",
+        [".pptx"] = "PPT 演示 (.pptx)", [".ppt"] = "PPT 演示 (.ppt)",
+        [".pdf"] = "PDF 文档 (.pdf)", [".txt"] = "文本文件 (.txt)", [".md"] = "Markdown (.md)",
+        [".jpg"] = "图片 (.jpg)", [".jpeg"] = "图片 (.jpeg)", [".png"] = "图片 (.png)",
+        [".gif"] = "图片 (.gif)", [".bmp"] = "图片 (.bmp)",
+        [".mp3"] = "音频 (.mp3)", [".wav"] = "音频 (.wav)", [".flac"] = "音频 (.flac)",
+        [".mp4"] = "视频 (.mp4)", [".avi"] = "视频 (.avi)", [".mkv"] = "视频 (.mkv)", [".mov"] = "视频 (.mov)",
+        [".exe"] = "程序 (.exe)", [".msi"] = "安装包 (.msi)",
+        [".zip"] = "压缩包 (.zip)", [".rar"] = "压缩包 (.rar)", [".7z"] = "压缩包 (.7z)",
     };
 
-    // 内置类型库 - 按类别分组
     private static readonly Dictionary<string, List<string>> BuiltInTypeLibrary = new()
     {
         ["文档类"] = new() { ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".pdf", ".txt", ".md" },
@@ -54,15 +69,152 @@ public partial class SettingsForm : Form
         ["文件夹"] = new() { "folder" }
     };
 
-    public SettingsForm(AppConfig config, ConfigManager configManager)
+    private static readonly char[] CustomTypeSeparators = [',', '，'];
+
+    public SettingsForm(AppConfig config)
     {
         _config = config;
-        _configManager = configManager;
         InitializeComponent();
         Load += SettingsForm_Load;
+       Shown += (_, _) => UpdateCardLayout();
+        Resize += (_, _) => UpdateCardLayout();
         dgvPaths.CellDoubleClick += DgvPaths_CellDoubleClick;
         btnAddType.Click += BtnAddType_Click;
     }
+
+    /// <summary>
+    /// 按当前内容区宽度重新计算卡片宽度，并调整内部控件位置。
+    /// </summary>
+    private void UpdateCardLayout()
+    {
+        if (_content == null) return;
+        int cardW = Math.Max(580, _content.ClientSize.Width - 40);
+        // 调整卡片宽度
+        if (_cardGeneral != null) _cardGeneral.Width = cardW;
+        if (_cardPaths != null) _cardPaths.Width = cardW;
+        if (_cardExcludes != null) _cardExcludes.Width = cardW;
+        if (_buttonRow != null) _buttonRow.Width = cardW;
+        // 调整内部控件位置（右侧对齐的按钮）
+        if (btnDefaultBrowse != null) btnDefaultBrowse.Left = cardW - 106;
+        if (flowExcludes != null) flowExcludes.Width = cardW - 32 - 140;
+        if (btnAddExclude != null) btnAddExclude.Left = cardW - 136;
+        if (btnRemoveExclude != null) btnRemoveExclude.Left = cardW - 136;
+        if (btnCancel != null) btnCancel.Left = cardW - 100;
+        if (btnSave != null) btnSave.Left = cardW - 200;
+        if (dgvPaths != null) dgvPaths.Width = cardW - 32;
+        if (txtDefaultPath != null) txtDefaultPath.Width = cardW - 120 - 106;
+        // 最大重试区域居中
+        if (lblRetries != null && nudRetries != null)
+        {
+            int retriesWidth = lblRetries.Width + 6 + nudRetries.Width;
+            int centerX = (cardW - retriesWidth) / 2;
+            lblRetries.Left = centerX;
+            nudRetries.Left = centerX + lblRetries.Width + 6;
+        }
+    }
+
+    private void InitializeComponent()
+    {
+        Theme.Apply(this);
+        Text = "藏宝鼠 - 设置";
+        Size = new Size(1000, 700);
+        StartPosition = FormStartPosition.CenterScreen;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MinimumSize = new Size(620, 480);
+        MaximizeBox = false;
+        MinimizeBox = false;
+        var icon = Theme.LoadAppIconBitmap();
+        if (icon != null) Icon = Icon.FromHandle(((Bitmap)icon).GetHicon());
+
+        _content = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.BgApp, Padding = new Padding(20) };
+        var content = _content;
+        var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = false, BackColor = Theme.BgApp };
+        int cardW = Math.Max(580, content.ClientSize.Width - 40);
+
+        // ===== 常规设置卡片 =====
+        _cardGeneral = new CardPanel { Size = new Size(cardW, 76), Margin = new Padding(0, 0, 0, 16) };
+        var cardGeneral = _cardGeneral;
+        var lblGeneralTitle = SectionTitle("常规设置");
+        chkEnabled = new CheckBox { Text = "启用自动归档", AutoSize = true, Location = new Point(16, 44) };
+        chkAutoStart = new CheckBox { Text = "开机自启动", AutoSize = true, Location = new Point(200, 44) };
+        lblRetries = new Label { Text = "最大重试:", AutoSize = true, Location = new Point(360, 46), ForeColor = Theme.TextSecondary };
+        nudRetries = new NumericUpDown { Location = new Point(430, 43), Size = new Size(90, 28), Minimum = 1, Maximum = 10, Value = 3, TextAlign = HorizontalAlignment.Center };
+        cardGeneral.Controls.AddRange(new Control[] { lblGeneralTitle, chkEnabled, chkAutoStart, lblRetries, nudRetries });
+
+        // ===== 类型路径卡片 =====
+        _cardPaths = new CardPanel { Size = new Size(cardW, 312), Margin = new Padding(0, 0, 0, 16) };
+        var cardPaths = _cardPaths;
+        var lblPathsTitle = SectionTitle("按类型单独设置目标路径（可选）");
+        dgvPaths = new DataGridView
+        {
+            Location = new Point(16, 44), Size = new Size(cardW - 32, 150),
+            AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect, RowHeadersVisible = false,
+            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill
+        };
+        colType = new DataGridViewTextBoxColumn { HeaderText = "类型", ReadOnly = true, FillWeight = 30 };
+        colPath = new DataGridViewTextBoxColumn { HeaderText = "目标路径（留空则使用默认路径）", FillWeight = 70 };
+        dgvPaths.Columns.AddRange(new DataGridViewColumn[] { colType, colPath });
+        Theme.StyleDataGridView(dgvPaths);
+
+        lblDefaultPath = new Label { Text = "默认存储路径:", AutoSize = true, Location = new Point(16, 210), ForeColor = Theme.TextSecondary };
+        txtDefaultPath = new TextBox { Location = new Point(120, 207), Size = new Size(320, 28), ReadOnly = true, PlaceholderText = "未设置默认路径" };
+        btnDefaultBrowse = new Button { Text = "浏览...", Size = new Size(90, 30), Location = new Point(cardW - 106, 205) };
+        Theme.StyleDefaultButton(btnDefaultBrowse);
+        btnDefaultBrowse.Click += BtnDefaultBrowse_Click;
+
+        btnAddType = new Button { Text = "添加类型...", Size = new Size(110, 30), Location = new Point(16, 250) };
+        btnRemoveType = new Button { Text = "移除选中", Size = new Size(110, 30), Location = new Point(136, 250) };
+        Theme.StyleDefaultButton(btnAddType);
+        Theme.StyleDefaultButton(btnRemoveType);
+        btnRemoveType.Click += BtnRemoveType_Click;
+
+        cardPaths.Controls.AddRange(new Control[] { lblPathsTitle, dgvPaths, lblDefaultPath, txtDefaultPath, btnDefaultBrowse, btnAddType, btnRemoveType });
+
+        // ===== 排除类型卡片 =====
+        _cardExcludes = new CardPanel { Size = new Size(cardW, 196), Margin = new Padding(0, 0, 0, 16) };
+        var cardExcludes = _cardExcludes;
+        lblExcludeHint = new Label { Text = "以下扩展名的文件将不会被处理：", AutoSize = true, Location = new Point(16, 14), ForeColor = Theme.TextSecondary };
+        flowExcludes = new FlowLayoutPanel
+        {
+            Location = new Point(16, 44), Size = new Size(cardW - 32 - 140, 110),
+            FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true,
+            BackColor = Theme.Surface, BorderStyle = BorderStyle.FixedSingle
+        };
+        btnAddExclude = new Button { Text = "添加...", Size = new Size(120, 30), Location = new Point(cardW - 136, 44) };
+        btnRemoveExclude = new Button { Text = "移除选中", Size = new Size(120, 30), Location = new Point(cardW - 136, 82) };
+        Theme.StyleDefaultButton(btnAddExclude);
+        Theme.StyleDefaultButton(btnRemoveExclude);
+        btnAddExclude.Click += BtnAddExclude_Click;
+        btnRemoveExclude.Click += BtnRemoveExclude_Click;
+        cardExcludes.Controls.AddRange(new Control[] { lblExcludeHint, flowExcludes, btnAddExclude, btnRemoveExclude });
+
+        // ===== 底部按钮行（独立于滚动区域，始终可见）=====
+        var bottomBar = new Panel { Dock = DockStyle.Bottom, Height = 56, BackColor = Theme.Surface, Padding = new Padding(12, 10, 12, 10) };
+        _buttonRow = new Panel { Size = new Size(cardW, 36), Anchor = AnchorStyles.Left | AnchorStyles.Top, Location = new Point(12, 10) };
+        var buttonRow = _buttonRow;
+        var btnReturn = new Button { Text = "返回主页面", Size = new Size(100, 34), Location = new Point(0, 0) };
+        Theme.StylePrimaryButton(btnReturn);
+        btnReturn.Click += (_, _) => RequestReturn?.Invoke(this, EventArgs.Empty);
+        btnCancel = new Button { Text = "取消", Size = new Size(90, 34), Location = new Point(cardW - 100, 0) };
+        btnSave = new Button { Text = "保存", Size = new Size(90, 34), Location = new Point(cardW - 200, 0) };
+        Theme.StyleDefaultButton(btnCancel);
+        Theme.StylePrimaryButton(btnSave);
+        btnSave.Click += BtnSave_Click;
+        btnCancel.Click += BtnCancel_Click;
+        buttonRow.Controls.AddRange(new Control[] { btnReturn, btnCancel, btnSave });
+        bottomBar.Controls.Add(buttonRow);
+
+        flow.Controls.AddRange(new Control[] { cardGeneral, cardPaths, cardExcludes });
+        content.Controls.Add(flow);
+        Controls.Add(content);
+        Controls.Add(bottomBar);
+    }
+
+    private static Label SectionTitle(string text) => new()
+    {
+        Text = text, Font = Theme.FontSection, ForeColor = Theme.Text, Location = new Point(16, 14), AutoSize = true
+    };
 
     private void SettingsForm_Load(object? sender, EventArgs e)
     {
@@ -71,360 +223,142 @@ public partial class SettingsForm : Form
         nudRetries.Value = _config.MaxRetries;
         txtDefaultPath.Text = _config.DefaultPath;
 
-        // 填充类型路径表（按目标路径分组显示）
-        var grouped = _config.TypePaths
-            .Where(k => !string.IsNullOrWhiteSpace(k.Value))
-            .GroupBy(kvp => kvp.Value)
-            .OrderBy(g => g.Any(x => x.Key == "folder") ? "!" : g.First().Key);
-
+        var grouped = _config.TypePaths.Where(k => !string.IsNullOrWhiteSpace(k.Value))
+            .GroupBy(kvp => kvp.Value).OrderBy(g => g.Any(x => x.Key == "folder") ? "!" : g.First().Key);
         foreach (var group in grouped)
         {
-            var displayNames = group
-                .Select(kvp => TypeDisplayNames.GetValueOrDefault(kvp.Key, kvp.Key))
-                .OrderBy(n => n);
-            var combinedDisplay = string.Join(", ", displayNames);
-            dgvPaths.Rows.Add(combinedDisplay, group.Key);
+            var displayNames = group.Select(kvp => TypeDisplayNames.GetValueOrDefault(kvp.Key, kvp.Key)).OrderBy(n => n);
+            dgvPaths.Rows.Add(string.Join(", ", displayNames), group.Key);
         }
-
-        // 填充排除列表（横向排列）
         foreach (var ext in _config.ExcludedExtensions.OrderBy(x => x))
-        {
             AddExcludeTag(ext);
-        }
     }
-
-    // ========== 类型路径相关 ==========
 
     private void DgvPaths_CellDoubleClick(object? sender, DataGridViewCellEventArgs e)
     {
         if (e.RowIndex < 0) return;
-
-        // 如果点击的是类型列，打开类型选择对话框
-        if (e.ColumnIndex == colType.Index)
-        {
-            ShowTypeSelectorDialog(e.RowIndex);
-        }
-        // 如果点击的是路径列，打开文件夹选择对话框
+        if (e.ColumnIndex == colType.Index) ShowTypeSelectorDialog(e.RowIndex);
         else if (e.ColumnIndex == colPath.Index)
         {
-            using var dialog = new FolderBrowserDialog
-            {
-                Description = "选择目标路径",
-                ShowNewFolderButton = true
-            };
-
+            using var dialog = new FolderBrowserDialog { Description = "选择目标路径", ShowNewFolderButton = true };
             var currentPath = dgvPaths.Rows[e.RowIndex].Cells[colPath.Index].Value?.ToString();
-            if (!string.IsNullOrWhiteSpace(currentPath))
-                dialog.SelectedPath = currentPath;
-
+            if (!string.IsNullOrWhiteSpace(currentPath)) dialog.SelectedPath = currentPath;
             if (dialog.ShowDialog() == DialogResult.OK)
                 dgvPaths.Rows[e.RowIndex].Cells[colPath.Index].Value = dialog.SelectedPath;
         }
     }
 
-    /// <summary>
-    /// 显示类型选择对话框
-    /// </summary>
     private void ShowTypeSelectorDialog(int rowIndex)
     {
-        // 解析当前行已配置的类型，用于保持勾选状态
         var alreadySelectedTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var currentDisplay = dgvPaths.Rows[rowIndex].Cells[colType.Index].Value?.ToString();
         if (!string.IsNullOrWhiteSpace(currentDisplay) && currentDisplay != "双击选择类型")
         {
-            var parts = currentDisplay.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            foreach (var part in parts)
-            {
-                var key = GetKeyFromDisplay(part.Trim());
-                alreadySelectedTypes.Add(key);
-            }
+            foreach (var part in currentDisplay.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                alreadySelectedTypes.Add(GetKeyFromDisplay(part.Trim()));
         }
 
         var form = new Form
         {
-            Text = "选择文件类型",
-            Size = new Size(600, 450),
+            Text = "选择文件类型", Size = new Size(600, 450),
             StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
-            MinimizeBox = false
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+            BackColor = Theme.BgApp, Font = Theme.FontBase()
         };
-
-        // TabControl 用于切换模板选择和自定义输入
-        var tabControl = new TabControl
-        {
-            Location = new Point(15, 15),
-            Size = new Size(550, 320)
-        };
-
-        // ========== Tab 1: 从模板选择 ==========
-        var tabPageTemplate = new TabPage("从模板选择")
-        {
-            Padding = new Padding(10)
-        };
-
-        var lblHint = new Label
-        {
-            Text = "从左侧选择类别，然后勾选要添加的文件类型：",
-            AutoSize = true,
-            Location = new Point(5, 10)
-        };
-
-        var lstCategories = new ListBox
-        {
-            Location = new Point(5, 40),
-            Size = new Size(150, 240),
-            SelectionMode = SelectionMode.One
-        };
-
-        var clbTypes = new CheckedListBox
-        {
-            Location = new Point(170, 40),
-            Size = new Size(360, 240),
-            CheckOnClick = true
-        };
-
-        tabPageTemplate.Controls.Add(lblHint);
-        tabPageTemplate.Controls.Add(lstCategories);
-        tabPageTemplate.Controls.Add(clbTypes);
-
-        // 填充类别列表
-        foreach (var category in BuiltInTypeLibrary.Keys.OrderBy(x => x))
-        {
-            lstCategories.Items.Add(category);
-        }
-
-        // 当选择类别时，更新复选框列表（已配置的类型保持勾选）
+        var tabControl = new TabControl { Location = new Point(15, 15), Size = new Size(550, 320) };
+        var tabPageTemplate = new TabPage("从模板选择") { Padding = new Padding(10), BackColor = Theme.Surface };
+        var lblHint = new Label { Text = "从左侧选择类别，然后勾选要添加的文件类型：", AutoSize = true, Location = new Point(5, 10), ForeColor = Theme.TextSecondary };
+        var lstCategories = new ListBox { Location = new Point(5, 40), Size = new Size(150, 240), SelectionMode = SelectionMode.One };
+        var clbTypes = new CheckedListBox { Location = new Point(170, 40), Size = new Size(360, 240), CheckOnClick = true };
+        tabPageTemplate.Controls.AddRange(new Control[] { lblHint, lstCategories, clbTypes });
+        foreach (var category in BuiltInTypeLibrary.Keys.OrderBy(x => x)) lstCategories.Items.Add(category);
         lstCategories.SelectedIndexChanged += (s, e) =>
         {
             clbTypes.Items.Clear();
-            if (lstCategories.SelectedIndex >= 0)
+            if (lstCategories.SelectedIndex >= 0 && BuiltInTypeLibrary.TryGetValue(lstCategories.SelectedItem?.ToString() ?? "", out var types))
             {
-                var selectedCategory = lstCategories.SelectedItem?.ToString();
-                if (!string.IsNullOrEmpty(selectedCategory) && BuiltInTypeLibrary.TryGetValue(selectedCategory, out var types))
-                {
-                    foreach (var type in types.OrderBy(x => x))
-                    {
-                        var displayName = TypeDisplayNames.GetValueOrDefault(type, type);
-                        var isChecked = alreadySelectedTypes.Contains(type);
-                        clbTypes.Items.Add(new KeyValuePair<string, string>(type, displayName), isChecked);
-                    }
-                }
+                foreach (var type in types.OrderBy(x => x))
+                    clbTypes.Items.Add(new KeyValuePair<string, string>(type, TypeDisplayNames.GetValueOrDefault(type, type)), alreadySelectedTypes.Contains(type));
             }
         };
-
-        // ========== Tab 2: 自定义输入 ==========
-        var tabPageCustom = new TabPage("自定义输入")
-        {
-            Padding = new Padding(10)
-        };
-
-        var lblCustomHint = new Label
-        {
-            Text = "输入文件扩展名（多个用逗号分隔），例如：.pdf, .docx, .xlsx",
-            AutoSize = true,
-            Location = new Point(5, 10)
-        };
-
-        var txtCustomTypes = new TextBox
-        {
-            Location = new Point(5, 40),
-            Size = new Size(520, 23),
-            PlaceholderText = ".pdf, .docx, .txt, folder"
-        };
-
-        var lblExample = new Label
-        {
-            Text = "示例：\n• 单个扩展名：.pdf\n• 多个扩展名：.pdf, .docx, .txt\n• 文件夹：folder\n• 支持带点或不带点：pdf 或 .pdf 都可以",
-            AutoSize = true,
-            Location = new Point(5, 75),
-            ForeColor = Color.Gray
-        };
-
-        tabPageCustom.Controls.Add(lblCustomHint);
-        tabPageCustom.Controls.Add(txtCustomTypes);
-        tabPageCustom.Controls.Add(lblExample);
-
-        // 添加两个 Tab 页
+        var tabPageCustom = new TabPage("自定义输入") { Padding = new Padding(10), BackColor = Theme.Surface };
+        var lblCustomHint = new Label { Text = "输入文件扩展名（多个用逗号分隔），例如：.pdf, .docx, .xlsx", AutoSize = true, Location = new Point(5, 10), ForeColor = Theme.TextSecondary };
+        var txtCustomTypes = new TextBox { Location = new Point(5, 40), Size = new Size(520, 23), PlaceholderText = ".pdf, .docx, .txt, folder" };
+        var lblExample = new Label { Text = "示例：\n• 单个扩展名：.pdf\n• 多个扩展名：.pdf, .docx, .txt\n• 文件夹：folder", AutoSize = true, Location = new Point(5, 75), ForeColor = Theme.TextTertiary };
+        tabPageCustom.Controls.AddRange(new Control[] { lblCustomHint, txtCustomTypes, lblExample });
         tabControl.TabPages.Add(tabPageTemplate);
         tabControl.TabPages.Add(tabPageCustom);
-
-        // 按钮
-        var btnOK = new Button
-        {
-            Text = "确定",
-            DialogResult = DialogResult.OK,
-            Location = new Point(380, 350),
-            Size = new Size(80, 30)
-        };
-
-        var btnCancel = new Button
-        {
-            Text = "取消",
-            DialogResult = DialogResult.Cancel,
-            Location = new Point(470, 350),
-            Size = new Size(80, 30)
-        };
-
-        form.Controls.Add(tabControl);
-        form.Controls.Add(btnOK);
-        form.Controls.Add(btnCancel);
+        var btnOK = new Button { Text = "确定", DialogResult = DialogResult.OK, Location = new Point(380, 350), Size = new Size(80, 30) };
+        var btnCancel2 = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(470, 350), Size = new Size(80, 30) };
+        Theme.StylePrimaryButton(btnOK);
+        Theme.StyleDefaultButton(btnCancel2);
+        form.Controls.AddRange(new Control[] { tabControl, btnOK, btnCancel2 });
         form.AcceptButton = btnOK;
-        form.CancelButton = btnCancel;
+        form.CancelButton = btnCancel2;
 
         if (form.ShowDialog() == DialogResult.OK)
         {
-            List<string> selectedTypes = new List<string>();
-
-            // 根据当前激活的 Tab 获取选择的类型
+            List<string> selectedTypes = new();
             if (tabControl.SelectedTab == tabPageTemplate)
             {
-                // 从模板选择
                 if (lstCategories.SelectedIndex >= 0)
-                {
                     for (int i = 0; i < clbTypes.CheckedItems.Count; i++)
-                    {
-                        if (clbTypes.CheckedItems[i] is KeyValuePair<string, string> kvp)
-                        {
-                            selectedTypes.Add(kvp.Key);
-                        }
-                    }
-                }
+                        if (clbTypes.CheckedItems[i] is KeyValuePair<string, string> kvp) selectedTypes.Add(kvp.Key);
             }
             else if (tabControl.SelectedTab == tabPageCustom)
             {
-                // 自定义输入
                 var customInput = txtCustomTypes.Text.Trim();
                 if (!string.IsNullOrWhiteSpace(customInput))
-                {
-                    // 按逗号分割
-                    var parts = customInput.Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries);
-                    foreach (var part in parts)
+                    foreach (var part in customInput.Split(CustomTypeSeparators, StringSplitOptions.RemoveEmptyEntries))
                     {
                         var type = part.Trim().ToLowerInvariant();
                         if (string.IsNullOrEmpty(type)) continue;
-
-                        // 如果是文件夹
-                        if (type == "folder" || type == "文件夹")
-                        {
-                            selectedTypes.Add("folder");
-                            continue;
-                        }
-
-                        // 确保以 . 开头
-                        if (!type.StartsWith("."))
-                        {
-                            type = "." + type;
-                        }
-
+                        if (type == "folder" || type == "文件夹") { selectedTypes.Add("folder"); continue; }
+                        if (!type.StartsWith('.')) type = "." + type;
                         selectedTypes.Add(type);
                     }
-                }
             }
-
             if (selectedTypes.Count > 0)
-            {
-                // 将所有选中类型合并显示在同一行
-                var displayNames = selectedTypes
-                    .Select(t => TypeDisplayNames.GetValueOrDefault(t, t))
-                    .ToList();
-                var combinedDisplay = string.Join(", ", displayNames);
-                dgvPaths.Rows[rowIndex].Cells[colType.Index].Value = combinedDisplay;
-            }
+                dgvPaths.Rows[rowIndex].Cells[colType.Index].Value = string.Join(", ", selectedTypes.Select(t => TypeDisplayNames.GetValueOrDefault(t, t)));
         }
     }
 
     private void BtnDefaultBrowse_Click(object? sender, EventArgs e)
     {
-        using var dialog = new FolderBrowserDialog
-        {
-            Description = "选择默认存储路径",
-            ShowNewFolderButton = true
-        };
-        if (!string.IsNullOrWhiteSpace(txtDefaultPath.Text))
-            dialog.SelectedPath = txtDefaultPath.Text;
-        if (dialog.ShowDialog() == DialogResult.OK)
-            txtDefaultPath.Text = dialog.SelectedPath;
+        using var dialog = new FolderBrowserDialog { Description = "选择默认存储路径", ShowNewFolderButton = true };
+        if (!string.IsNullOrWhiteSpace(txtDefaultPath.Text)) dialog.SelectedPath = txtDefaultPath.Text;
+        if (dialog.ShowDialog() == DialogResult.OK) txtDefaultPath.Text = dialog.SelectedPath;
     }
 
-    private void BtnAddType_Click(object? sender, EventArgs e)
-    {
-        // 创建新的空行
-        var rowIndex = dgvPaths.Rows.Add("双击选择类型", "");
-        
-        // 自动打开类型选择器
-        ShowTypeSelectorDialog(rowIndex);
-    }
+    private void BtnAddType_Click(object? sender, EventArgs e) => ShowTypeSelectorDialog(dgvPaths.Rows.Add("双击选择类型", ""));
 
     private void BtnRemoveType_Click(object? sender, EventArgs e)
     {
         if (dgvPaths.SelectedRows.Count == 0) return;
         foreach (var row in dgvPaths.SelectedRows.Cast<DataGridViewRow>())
-        {
-            if (!row.IsNewRow)
-                dgvPaths.Rows.Remove(row);
-        }
+            if (!row.IsNewRow) dgvPaths.Rows.Remove(row);
     }
-
-    // ========== 排除列表相关 ==========
 
     private void BtnAddExclude_Click(object? sender, EventArgs e)
     {
-        var input = Microsoft.VisualBasic.Interaction.InputBox(
-            "输入要排除的文件扩展名（如 .exe、.lnk）",
-            "添加排除类型", ".exe");
-
+        var input = Microsoft.VisualBasic.Interaction.InputBox("输入要排除的文件扩展名（如 .exe、.lnk）", "添加排除类型", ".exe");
         if (string.IsNullOrWhiteSpace(input)) return;
-
         var ext = input.Trim().ToLowerInvariant();
-        if (!ext.StartsWith('.'))
-            ext = "." + ext;
-
-        // 检查是否已存在
+        if (!ext.StartsWith('.')) ext = "." + ext;
         foreach (Control control in flowExcludes.Controls)
-        {
-            if (control is TagLabel tag && tag.Text == ext)
-            {
-                MessageBox.Show($"{ext} 已在排除列表中", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-        }
-
+            if (control is TagLabel tag && tag.Text == ext) { MessageBox.Show($"{ext} 已在排除列表中", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
         AddExcludeTag(ext);
     }
 
     private void BtnRemoveExclude_Click(object? sender, EventArgs e)
     {
-        // 移除所有选中的标签
         var toRemove = new List<TagLabel>();
         foreach (Control control in flowExcludes.Controls)
-        {
-            if (control is TagLabel tag && tag.IsSelected)
-            {
-                toRemove.Add(tag);
-            }
-        }
-        
-        foreach (var tag in toRemove)
-        {
-            flowExcludes.Controls.Remove(tag);
-            tag.Dispose();
-        }
+            if (control is TagLabel tag && tag.IsSelected) toRemove.Add(tag);
+        foreach (var tag in toRemove) { flowExcludes.Controls.Remove(tag); tag.Dispose(); }
     }
 
-    /// <summary>
-    /// 添加排除标签到 FlowLayoutPanel
-    /// </summary>
-    private void AddExcludeTag(string text)
-    {
-        var tag = new TagLabel(text)
-        {
-            Margin = new Padding(3)
-        };
-        flowExcludes.Controls.Add(tag);
-    }
-
-    // ========== 保存/取消 ==========
+    private void AddExcludeTag(string text) => flowExcludes.Controls.Add(new TagLabel(text) { Margin = new Padding(4) });
 
     private void BtnSave_Click(object? sender, EventArgs e)
     {
@@ -432,55 +366,53 @@ public partial class SettingsForm : Form
         _config.AutoStart = chkAutoStart.Checked;
         _config.MaxRetries = (int)nudRetries.Value;
         _config.DefaultPath = txtDefaultPath.Text.Trim();
-
-        // 从 DataGridView 读取类型路径
         _config.TypePaths.Clear();
         foreach (var row in dgvPaths.Rows.Cast<DataGridViewRow>())
         {
             var display = row.Cells[colType.Index].Value?.ToString();
             var path = row.Cells[colPath.Index].Value?.ToString() ?? "";
             if (string.IsNullOrWhiteSpace(display)) continue;
-
-            // 支持一行包含多个类型（逗号分隔）
-            var displayParts = display.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            foreach (var part in displayParts)
-            {
-                var key = GetKeyFromDisplay(part.Trim());
-                _config.TypePaths[key] = path;
-            }
+            foreach (var part in display.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                _config.TypePaths[GetKeyFromDisplay(part.Trim())] = path;
         }
-
-        // 从 FlowLayoutPanel 读取排除列表
         var excludedList = new List<string>();
         foreach (Control control in flowExcludes.Controls)
-        {
-            if (control is TagLabel tag)
-            {
-                excludedList.Add(tag.Text);
-            }
-        }
+            if (control is TagLabel tag) excludedList.Add(tag.Text);
         _config.ExcludedExtensions = excludedList.Distinct().ToList();
-
-        _configManager.Save(_config);
+        ConfigManager.Save(_config);
         UpdateAutoStart(_config.AutoStart);
         _saved = true;
-        Close();
+        SettingsSaved?.Invoke(this, EventArgs.Empty);
+        // 保存后留在设置页面，不自动返回主页；按钮显示短暂确认反馈
+        FlashSaveButton();
     }
 
-    private void BtnCancel_Click(object? sender, EventArgs e)
+    private void BtnCancel_Click(object? sender, EventArgs e) { _saved = false; Close(); }
+
+    /// <summary>保存按钮短暂显示"已保存"确认反馈</summary>
+    private void FlashSaveButton()
     {
-        _saved = false;
-        Close();
+        if (btnSave == null) return;
+        var originalText = btnSave.Text;
+        btnSave.Text = "✓ 已保存";
+        btnSave.Enabled = false;
+        var timer = new System.Windows.Forms.Timer { Interval = 1500 };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            timer.Dispose();
+            if (!btnSave.IsDisposed)
+            {
+                btnSave.Text = originalText;
+                btnSave.Enabled = true;
+            }
+        };
+        timer.Start();
     }
-
-    // ========== 辅助方法 ==========
 
     private static string GetKeyFromDisplay(string displayName)
     {
-        foreach (var kvp in TypeDisplayNames)
-        {
-            if (kvp.Value == displayName) return kvp.Key;
-        }
+        foreach (var kvp in TypeDisplayNames) if (kvp.Value == displayName) return kvp.Key;
         return displayName;
     }
 
@@ -489,9 +421,7 @@ public partial class SettingsForm : Form
         const string runKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string appName = "DesktopStorageManager";
         using var key = Registry.CurrentUser.CreateSubKey(runKey);
-        if (enable)
-            key.SetValue(appName, $"\"{Application.ExecutablePath}\"");
-        else
-            key.DeleteValue(appName, false);
+        if (enable) key.SetValue(appName, $"\"{Application.ExecutablePath}\"");
+        else key.DeleteValue(appName, false);
     }
 }

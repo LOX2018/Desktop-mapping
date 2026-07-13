@@ -1,4 +1,3 @@
-using System.Drawing;
 using DesktopStorageManager.Config;
 using DesktopStorageManager.Services;
 using DesktopStorageManager.UI;
@@ -17,7 +16,7 @@ public class TrayAppContext : ApplicationContext
     private readonly DesktopWatcher _watcher;
     private readonly OperationService _operationService;
     private readonly ConfigManager _configManager;
-    private AppConfig _config;
+    private readonly AppConfig _config;
     private bool _isRunning;
 
     public TrayAppContext()
@@ -30,6 +29,33 @@ public class TrayAppContext : ApplicationContext
         InitializeTrayIcon();
         WireUpServices();
         ApplyConfig();
+
+        // 启动即打开主页面（联动记录页）。无论以何种方式启动
+        // （点击桌面/开始菜单快捷方式、开机自启动、安装完成后运行），
+        // 入口都是同一个 Main()，因此此处统一在启动时弹出主页面，
+        // 关闭后仍驻留托盘继续后台监控，可再次通过托盘打开。
+        OpenLinkageRecords();
+    }
+
+    /// <summary>
+    /// 打开（或激活已打开的）主页面（联动记录页）。
+    /// 抽出为独立方法，便于启动时自动打开与托盘双击复用同一逻辑。
+    /// </summary>
+    private void OpenLinkageRecords()
+    {
+        if (_linkageForm is { IsDisposed: false })
+        {
+            _linkageForm.BringToFront();
+            return;
+        }
+        _linkageForm = new LinkageRecordsForm(_config, _configManager, () =>
+        {
+            ApplyConfig();
+            UpdateTrayMenuChecked();
+        });
+        _linkageForm.FormClosed += (_, _) => _linkageForm = null;
+        _linkageForm.Show();
+        Logger.Info("启动即打开主页面（联动记录）");
     }
 
     private void InitializeTrayIcon()
@@ -63,6 +89,8 @@ public class TrayAppContext : ApplicationContext
         contextMenu.Items.Add(new ToolStripSeparator());
         
         contextMenu.Items.Add("设置", null, OnSettingsClick);
+        contextMenu.Items.Add("联动记录", null, OnLinkageRecordsClick);
+        contextMenu.Items.Add("软件迁移", null, OnRelocationClick);
         contextMenu.Items.Add(new ToolStripSeparator());
 
         _enableItem = new ToolStripMenuItem("启用自动归档")
@@ -74,16 +102,19 @@ public class TrayAppContext : ApplicationContext
         contextMenu.Items.Add(_enableItem);
 
         contextMenu.Items.Add(new ToolStripSeparator());
+        contextMenu.Items.Add("重试清理残留", null, OnRetryCleanupClick);
         contextMenu.Items.Add("退出", null, OnExitClick);
 
         _notifyIcon.ContextMenuStrip = contextMenu;
-        _notifyIcon.DoubleClick += OnSettingsClick;
+        // 双击托盘：打开联动记录主界面（而非设置页）
+        _notifyIcon.DoubleClick += OnLinkageRecordsClick;
     }
 
     private void WireUpServices()
     {
         _watcher.ItemReady += OnItemReady;
         _watcher.ShortcutCleanupCompleted += OnShortcutCleanupCompleted;
+        _watcher.StaleShortcutsDetected += OnStaleShortcutsDetected;
         _operationService.OperationCompleted += OnOperationCompleted;
     }
 
@@ -124,17 +155,31 @@ public class TrayAppContext : ApplicationContext
         }
     }
 
-    private void OnShortcutCleanupCompleted(string shortcutName, bool success)
+    private void OnShortcutCleanupCompleted(string shortcutName, bool success, string? error)
     {
         var msg = success
             ? $"已同步删除目标文件（{shortcutName}）"
-            : $"同步删除目标失败（{shortcutName}）";
+            : $"联动删除失败（{shortcutName}）：{error ?? "未知原因"}";
         OnOperationCompleted(msg, success);
+    }
+
+    private void OnStaleShortcutsDetected(int count)
+    {
+        try
+        {
+            _notifyIcon.ShowBalloonTip(5000, "藏宝鼠",
+                $"发现 {count} 个归档快捷方式可能已被删除或移走，其目标仍保留在磁盘。\n请打开“联动记录”确认是否清理（避免误删被移走的真实数据）。",
+                ToolTipIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("显示离线缺失气泡失败", ex);
+        }
     }
 
     private void OnSettingsClick(object? sender, EventArgs e)
     {
-        using var form = new SettingsForm(_config, _configManager);
+        using var form = new SettingsForm(_config);
         form.ShowDialog();
 
         if (form.Saved)
@@ -145,12 +190,46 @@ public class TrayAppContext : ApplicationContext
         }
     }
 
+    private LinkageRecordsForm? _linkageForm;
+
+    private void OnLinkageRecordsClick(object? sender, EventArgs e)
+    {
+        OpenLinkageRecords();
+    }
+
+    private AppRelocationForm? _relocationForm;
+
+    private void OnRelocationClick(object? sender, EventArgs e)
+    {
+        if (_relocationForm is { IsDisposed: false })
+        {
+            _relocationForm.BringToFront();
+            return;
+        }
+        _relocationForm = new AppRelocationForm(_config);
+        _relocationForm.FormClosed += (_, _) => _relocationForm = null;
+        _relocationForm.Show();
+        Logger.Info("打开软件迁移主界面");
+    }
+
+    private void OnRetryCleanupClick(object? sender, EventArgs e)
+    {
+        var count = _watcher.PendingCleanupCount;
+        if (count == 0)
+        {
+            _notifyIcon.ShowBalloonTip(2000, "藏宝鼠", "当前没有待清理的残留目标", ToolTipIcon.Info);
+            return;
+        }
+        _watcher.TriggerRetryCleanup();
+        _notifyIcon.ShowBalloonTip(2000, "藏宝鼠", $"已触发 {count} 个残留目标的清理重试", ToolTipIcon.Info);
+    }
+
     private void OnToggleEnabled(object? sender, EventArgs e)
     {
         if (sender is ToolStripMenuItem item)
         {
             _config.IsEnabled = item.Checked;
-            _configManager.Save(_config);
+            ConfigManager.Save(_config);
             ApplyConfig();
             Logger.Info($"自动归档已{(item.Checked ? "启用" : "禁用")}");
         }
@@ -189,7 +268,7 @@ public class TrayAppContext : ApplicationContext
         if (result != DialogResult.Yes) return;
 
         // 显示进度对话框（Show 模式下不会自动释放，设为关闭即释放避免资源泄漏）
-        var progressDialog = new UI.ProgressDialog();
+        var progressDialog = new ProgressDialog();
         progressDialog.Show();
         progressDialog.FormClosed += (_, _) => progressDialog.Dispose();
 
@@ -197,7 +276,7 @@ public class TrayAppContext : ApplicationContext
         var desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
 
         // 订阅进度事件（保存引用以便完成后取消订阅，避免累积泄漏）
-        Action<string, int, int, string> progressHandler = (currentItem, completed, total, message) =>
+        void ProgressHandler(string currentItem, int completed, int total, string message)
         {
             try
             {
@@ -207,12 +286,11 @@ public class TrayAppContext : ApplicationContext
             {
                 // 对话框已关闭，忽略后续更新
             }
-        };
-        _operationService.BatchProgress += progressHandler;
+        }
+        _operationService.BatchProgress += ProgressHandler;
 
         // 操作完成后取消订阅并关闭对话框
-        Action<string, bool>? completionHandler = null;
-        completionHandler = (message, success) =>
+        void CompletionHandler(string message, bool success)
         {
             try
             {
@@ -225,11 +303,11 @@ public class TrayAppContext : ApplicationContext
             finally
             {
                 // 取消订阅避免内存泄漏（进度与完成事件都要解除）
-                _operationService.OperationCompleted -= completionHandler;
-                _operationService.BatchProgress -= progressHandler;
+                _operationService.OperationCompleted -= CompletionHandler;
+                _operationService.BatchProgress -= ProgressHandler;
             }
-        };
-        _operationService.OperationCompleted += completionHandler;
+        }
+        _operationService.OperationCompleted += CompletionHandler;
 
         // 在后台线程执行
         Task.Run(() =>

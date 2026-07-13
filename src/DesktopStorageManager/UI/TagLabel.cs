@@ -1,5 +1,4 @@
-using System.Drawing;
-using System.Windows.Forms;
+
 
 namespace DesktopStorageManager.UI;
 
@@ -36,16 +35,16 @@ public class TagLabel : Panel
             Margin = new Padding(8, 4, 8, 4),
             TextAlign = ContentAlignment.MiddleCenter,
             BackColor = Color.Transparent,
-            ForeColor = Color.White
+            ForeColor = Theme.TextOnPrimary
         };
         
-        this.Controls.Add(_label);
+        Controls.Add(_label);
         
         // 设置默认样式
         UpdateAppearance();
         
         // 添加点击事件
-        this.Click += (s, e) => IsSelected = !IsSelected;
+        Click += (s, e) => IsSelected = !IsSelected;
         _label.Click += (s, e) => IsSelected = !IsSelected;
     }
 
@@ -53,15 +52,15 @@ public class TagLabel : Panel
     {
         if (_isSelected)
         {
-            // 选中状态：红色背景
-            this.BackColor = Color.FromArgb(220, 53, 69);
-            this.Padding = new Padding(0);
+            // 选中状态：危险色背景（来自统一主题）
+            BackColor = Theme.Danger;
+            Padding = new Padding(0);
         }
         else
         {
-            // 未选中状态：蓝色背景
-            this.BackColor = Color.FromArgb(0, 123, 255);
-            this.Padding = new Padding(0);
+            // 未选中状态：主色背景
+            BackColor = Theme.Primary;
+            Padding = new Padding(0);
         }
     }
 
@@ -73,12 +72,12 @@ public class TagLabel : Panel
         using var path = new System.Drawing.Drawing2D.GraphicsPath();
         int radius = 8;
         path.AddArc(0, 0, radius, radius, 180, 90);
-        path.AddArc(this.Width - radius, 0, radius, radius, 270, 90);
-        path.AddArc(this.Width - radius, this.Height - radius, radius, radius, 0, 90);
-        path.AddArc(0, this.Height - radius, radius, radius, 90, 90);
+        path.AddArc(Width - radius, 0, radius, radius, 270, 90);
+        path.AddArc(Width - radius, Height - radius, radius, radius, 0, 90);
+        path.AddArc(0, Height - radius, radius, radius, 90, 90);
         path.CloseFigure();
         
-        using var brush = new SolidBrush(this.BackColor);
+        using var brush = new SolidBrush(BackColor);
         e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         e.Graphics.FillPath(brush, path);
     }

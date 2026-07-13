@@ -3,8 +3,8 @@
 
 #define MyAppName "藏宝鼠"
 #define MyAppNameEn "TreasureMouse"
-#define MyAppVersion "1.0.0"
-#define MyAppPublisher "藏宝鼠团队"
+#define MyAppVersion "2.30"
+#define MyAppPublisher "洛克斯个人开发"
 #define MyAppExeName "TreasureMouse.exe"
 
 [Setup]
@@ -17,7 +17,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=
 OutputDir=installer
-OutputBaseFilename=藏宝鼠_Setup_v1.0.0
+OutputBaseFilename=藏宝鼠_Setup_v2.30
 SetupIconFile=src\DesktopStorageManager\Resources\app.ico
 Compression=lzma2/ultra64
 SolidCompression=yes

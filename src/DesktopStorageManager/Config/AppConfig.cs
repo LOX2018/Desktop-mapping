@@ -20,6 +20,12 @@ public class AppConfig
     public string DefaultPath { get; set; } = "";
 
     /// <summary>
+    /// 软件/目录软链接迁移的目标根路径（藏宝鼠双引擎之一：viap 式 Junction 迁移）。
+    /// 真实数据搬到这里，原安装/存储位置建 Junction 透明指回。
+    /// </summary>
+    public string RelocationPath { get; set; } = "";
+
+    /// <summary>
     /// 按文件类型单独配置的目标路径（覆盖 DefaultPath）
     /// Key 为类型标识（扩展名如 ".docx"，或 "folder" 表示文件夹）
     /// Value 为目标存储路径
