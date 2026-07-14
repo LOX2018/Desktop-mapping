@@ -35,10 +35,10 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 Name: "quicklaunchicon"; Description: "创建快速启动栏快捷方式(&Q)"; GroupDescription: "附加选项:"; Flags: unchecked
 
 [Files]
-; 主程序
-Source: "publish\app\TreasureMouse.exe"; DestDir: "{app}"; Flags: ignoreversion
-; 资源文件
-Source: "publish\app\Resources\*"; DestDir: "{app}\Resources"; Flags: ignoreversion recursesubdirs
+; 发布目录全部文件：主程序 exe、托管程序集 dll、.NET 运行时、配置文件、Resources 子目录等。
+; 注意：框架依赖模式下 TreasureMouse.exe 只是原生启动壳，必须同目录存在 TreasureMouse.dll 才能运行；
+; 之前只复制 exe+Resources 导致安装后缺 dll 无法启动。此处用通配递归包含整个 publish\app 目录。
+Source: "publish\app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

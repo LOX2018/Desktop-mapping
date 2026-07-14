@@ -8,6 +8,7 @@
 - **修复手动调整窗口宽度后边框重影**：统计卡片（`CardPanel`）与联动记录表格外框（`tableWrapper`）均为手绘边框，宽度变化（拉伸窗口）时未强制重绘，旧位置边框残留形成重影。`CardPanel` 加 `ResizeRedraw = true`；`tableWrapper` 订阅 `Resize` 事件调用 `Invalidate()` 重绘。
 - **修复最小宽度下统计卡片数字溢出**：统计卡片数字与标签原左右并排、采用固定 22px 字号与固定间隙，窗口拉到最小时数字溢出卡片。改为间隙随卡片宽度自适应（2~6px），数字字号按「卡片可用宽 − 标签宽 − 间隙」精确测量后等比缩放（11~22px），保证整组始终落在卡片内框。
 - **修复主页面表格在 Release 构建下不显示（热修）**：联动记录表格区高度由 `AdjustHeightToRows` 依据父容器 `_hostPanel` 的 `ClientSize.Height` 钳制。窗体 `Load` 阶段（尤其 Release 冷启动）`_hostPanel` 的 `Dock=Fill` 布局尚未稳定、高度可能为 0，导致表格区被算成 0 高度整块不可见；Debug 构建因 JIT 不优化、加载慢而布局已就绪，故之前未复现。修复：`AdjustHeightToRows` 在 `available<=0` 时不再钳制（保证表头+至少一行始终可见），并将高度调整延迟到布局完成后（`BeginInvoke`）执行。
+- **修复安装包装后无法启动（打包热修）**：原 `setup.iss` 的 `[Files]` 段仅打包 `TreasureMouse.exe` 与 `Resources`，遗漏了框架依赖必需的托管程序集 `TreasureMouse.dll` 及配置文件，导致安装后程序因找不到程序集而无法启动（本地直接运行 `publish\app` 因 dll 齐全而正常）。改为通配递归包含整个 `publish\app` 目录；并将发布方式从框架依赖改为 **self-contained（自带 .NET 8 运行时）**，目标机无需预装任何运行时即可启动。安装包体积由约 3.3MB 增至约 48MB。
 
 ## v2.01 (2026-07-13)
 
