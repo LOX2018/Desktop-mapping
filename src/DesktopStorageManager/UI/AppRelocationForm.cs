@@ -310,30 +310,29 @@ public class AppRelocationForm : Form
             BorderStyle = BorderStyle.FixedSingle,
             AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
             SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-            Font = Theme.FontBase(9F)
+            Font = Theme.FontBase(9F),
+            // 只保留垂直滚动条：避免出现水平滚动条遮挡表格末行。
+            // 原因为：行数多→垂直滚动条出现→挤占客户区宽度→固定列总宽超限→水平滚动条冒出并压住末行底部。
+            ScrollBars = ScrollBars.Vertical
         };
         Theme.StyleDataGridView(grid);
         foreach (var (name, header, width) in cols)
         {
+            DataGridViewColumn col;
             if (name.EndsWith("ChkA") || name.EndsWith("ChkH"))
             {
-                var chk = new DataGridViewCheckBoxColumn { Name = name, HeaderText = header, Width = width, ReadOnly = false };
-                grid.Columns.Add(chk);
-            }
-            else if (name == fillColumn)
-            {
-                // 填充列：吸收网格剩余宽度，消除右侧留白
-                var col = new DataGridViewTextBoxColumn { Name = name, HeaderText = header, ReadOnly = true };
-                col.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-                col.FillWeight = 1;
-                col.MinimumWidth = Math.Min(width, 120);
-                grid.Columns.Add(col);
+                col = new DataGridViewCheckBoxColumn { Name = name, HeaderText = header, ReadOnly = false };
             }
             else
             {
-                var col = new DataGridViewTextBoxColumn { Name = name, HeaderText = header, Width = width, ReadOnly = true };
-                grid.Columns.Add(col);
+                col = new DataGridViewTextBoxColumn { Name = name, HeaderText = header, ReadOnly = true };
             }
+            // 全部列采用 Fill 模式，以传入的 width 作为相对权重（FillWeight），
+            // 保证列间比例稳定且列总宽始终等于网格客户区宽度（含垂直滚动条占用的宽度也会自动扣减），
+            // 因此无论窗口宽窄、是否出现垂直滚动条，都不会再触发水平滚动条遮挡末行。
+            col.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            col.FillWeight = Math.Max(width, 1);
+            grid.Columns.Add(col);
         }
         return grid;
     }
