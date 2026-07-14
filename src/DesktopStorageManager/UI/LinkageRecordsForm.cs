@@ -601,7 +601,10 @@ public class LinkageRecordsForm : Form
             _statInvalid.Text = invalid.ToString();
             _statShortcutMissing.Text = missing.ToString();
             _lblStatus.Text = $"共 {entries.Count} 条联动记录（有效 {valid} · 目标缺失 {invalid} · 离线缺失 {missing}）";
-            AdjustHeightToRows(entries.Count);
+            // 延迟到当前消息处理完毕、窗体布局稳定后再调整表格区高度：
+            // Load 阶段直接调用时父容器(_hostPanel)的 ClientSize 可能尚未就绪（Release 构建下更明显），
+            // 会导致表格区被算成 0 高度、整个表格不可见。BeginInvoke 确保布局完成后再计算。
+            this.BeginInvoke(new Action(() => AdjustHeightToRows(entries.Count)));
             FitAllStatNumbers();
             Logger.Info($"联动记录页面刷新：{entries.Count} 条");
         }
@@ -657,11 +660,15 @@ public class LinkageRecordsForm : Form
         int gridHeight = _dgv.ColumnHeadersHeight + rows * _dgv.RowTemplate.Height + 2;
         int desiredHeight = gridHeight + _content.Padding.Top + _content.Padding.Bottom;
 
-        // 计算表格区可用的最大高度：_content 的父容器（_hostPanel）客户区高度
-        // 注意：_content 是 _hostPanel 的子控件，不能用 this.Controls 遍历（否则会把 _hostPanel 自身高度也算进去导致 available=0）
-        int available = (_content.Parent ?? _hostPanel).ClientSize.Height;
+        // 计算表格区可用的最大高度：_content 的父容器（_hostPanel）客户区高度。
+        // 注意：_content 是 _hostPanel 的子控件，不能用 this.Controls 遍历（否则会把 _hostPanel 自身高度也算进去）。
+        int available = (_content.Parent ?? _hostPanel)?.ClientSize.Height ?? 0;
 
-        _content.Height = Math.Min(desiredHeight, Math.Max(available, 0));
+        // 关键修复：布局尚未完成时（如窗体 Load 阶段、Release 构建冷启动）_hostPanel.ClientSize.Height 可能为 0，
+        // 若据此把表格区高度钳制成 0，整个 DataGridView 会不可见。
+        // 因此仅当父容器已正确布局（available>0）时才限制为可用空间上限；否则直接使用期望高度，
+        // 保证“表头 + 至少一行”始终可见。
+        _content.Height = available > 0 ? Math.Min(desiredHeight, available) : desiredHeight;
     }
 
     // 主页面全部控件（切换页面时隐藏/显示）

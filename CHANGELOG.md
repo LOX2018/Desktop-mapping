@@ -7,6 +7,7 @@
 - **删除主界面「打开快捷方式位置」按钮**：移除工具栏该按钮及其事件处理，连带删除已无引用的 `OpenShortcutLocation()` 方法。
 - **修复手动调整窗口宽度后边框重影**：统计卡片（`CardPanel`）与联动记录表格外框（`tableWrapper`）均为手绘边框，宽度变化（拉伸窗口）时未强制重绘，旧位置边框残留形成重影。`CardPanel` 加 `ResizeRedraw = true`；`tableWrapper` 订阅 `Resize` 事件调用 `Invalidate()` 重绘。
 - **修复最小宽度下统计卡片数字溢出**：统计卡片数字与标签原左右并排、采用固定 22px 字号与固定间隙，窗口拉到最小时数字溢出卡片。改为间隙随卡片宽度自适应（2~6px），数字字号按「卡片可用宽 − 标签宽 − 间隙」精确测量后等比缩放（11~22px），保证整组始终落在卡片内框。
+- **修复主页面表格在 Release 构建下不显示（热修）**：联动记录表格区高度由 `AdjustHeightToRows` 依据父容器 `_hostPanel` 的 `ClientSize.Height` 钳制。窗体 `Load` 阶段（尤其 Release 冷启动）`_hostPanel` 的 `Dock=Fill` 布局尚未稳定、高度可能为 0，导致表格区被算成 0 高度整块不可见；Debug 构建因 JIT 不优化、加载慢而布局已就绪，故之前未复现。修复：`AdjustHeightToRows` 在 `available<=0` 时不再钳制（保证表头+至少一行始终可见），并将高度调整延迟到布局完成后（`BeginInvoke`）执行。
 
 ## v2.01 (2026-07-13)
 
