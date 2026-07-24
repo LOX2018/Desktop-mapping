@@ -1,3 +1,4 @@
+using System.Threading;
 using DesktopStorageManager.Config;
 using DesktopStorageManager.Services;
 using DesktopStorageManager.UI;
@@ -18,23 +19,86 @@ public class TrayAppContext : ApplicationContext
     private readonly ConfigManager _configManager;
     private readonly AppConfig _config;
     private bool _isRunning;
+    /// <summary>
+    /// 归档就绪标志：开机后目标盘（如 D:、网络盘、移动盘）往往要等约十几秒才就绪，
+    /// 此间创建的文件若直接归档，会因盘不可访问而移动失败并被永久跳过。
+    /// 启动期目标盘未就绪时，OnItemReady 改为缓冲待归档项，盘就绪后再统一释放处理。
+    /// </summary>
+    private bool _archiveReady;
+    private readonly object _bufferLock = new();
+    private readonly List<(string Path, bool IsDir)> _startupBuffer = new();
+    // 单实例模式下，第二个进程通过该事件请求“弹出主界面”。
+    // 用一个隐藏 Control 作为 UI 线程桥，把事件信号转发到 UI 线程执行显示逻辑。
+    private readonly EventWaitHandle? _showEvent;
+    private readonly Control _uiBridge = new Control();
 
-    public TrayAppContext()
+    public TrayAppContext(bool openRelocation = false, EventWaitHandle? showEvent = null)
     {
+        _showEvent = showEvent;
         _configManager = new ConfigManager();
         _config = _configManager.Load();
         _operationService = new OperationService();
         _watcher = new DesktopWatcher();
 
+        // 强制在 UI 线程创建句柄，供跨线程 BeginInvoke 使用
+        _uiBridge.CreateControl();
+
         InitializeTrayIcon();
         WireUpServices();
         ApplyConfig();
+        EnsureArchiveReady();   // 启动期等待归档目标盘就绪，避免加载窗口内创建的文件被永久跳过
 
-        // 启动即打开主页面（联动记录页）。无论以何种方式启动
-        // （点击桌面/开始菜单快捷方式、开机自启动、安装完成后运行），
-        // 入口都是同一个 Main()，因此此处统一在启动时弹出主页面，
-        // 关闭后仍驻留托盘继续后台监控，可再次通过托盘打开。
-        OpenLinkageRecords();
+        // 监听“第二个进程请求显示主界面”的事件，将其转发到 UI 线程
+        if (_showEvent != null)
+        {
+            var ev = _showEvent;
+            var bridge = _uiBridge;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                while (true)
+                {
+                    try { ev.WaitOne(); }
+                    catch { break; }
+                    try { bridge.BeginInvoke(new Action(ShowMainWindow)); }
+                    catch { /* 应用正在退出，窗口句柄已销毁，忽略 */ }
+                }
+            });
+        }
+
+        if (openRelocation)
+        {
+            // 以管理员身份提权重启后直接进入「软件迁移」页（迁移功能需要管理员权限）
+            OnRelocationClick(null, EventArgs.Empty);
+            Logger.Info("启动即打开软件迁移页（--migrate）");
+        }
+        else
+        {
+            // 启动即打开主页面（联动记录页）。无论以何种方式启动
+            // （点击桌面/开始菜单快捷方式、开机自启动、安装完成后运行），
+            // 入口都是同一个 Main()，因此此处统一在启动时弹出主页面，
+            // 关闭后仍驻留托盘继续后台监控，可再次通过托盘打开。
+            OpenLinkageRecords();
+        }
+    }
+
+    /// <summary>
+    /// 由单实例事件触发：若主界面已存在则还原并置前；否则重新打开主界面。
+    /// 解决“程序驻留托盘时再次点击快捷方式毫无反应”的问题。
+    /// </summary>
+    private void ShowMainWindow()
+    {
+        if (_linkageForm is { IsDisposed: false })
+        {
+            if (_linkageForm.WindowState == FormWindowState.Minimized)
+                _linkageForm.WindowState = FormWindowState.Normal;
+            _linkageForm.Show();
+            _linkageForm.BringToFront();
+            _linkageForm.Activate();
+        }
+        else
+        {
+            OpenLinkageRecords();
+        }
     }
 
     /// <summary>
@@ -136,9 +200,103 @@ public class TrayAppContext : ApplicationContext
             Logger.Info("自动归档未启用（功能关闭或未配置目标路径），快捷方式删除联动仍生效");
     }
 
+    /// <summary>
+    /// 启动期“归档就绪”等待：开机后归档目标盘（D:/网络盘/移动盘等）往往要等十几秒才就绪。
+    /// 此间创建的文件若立即归档，会因盘不可访问而移动失败且被永久跳过（watcher 已将其标记为已处理）。
+    /// 这里轮询目标盘根，全部就绪（或超时）后才放行归档；期间到达的待归档项先缓冲，就绪后统一释放处理。
+    /// </summary>
+    private void EnsureArchiveReady()
+    {
+        if (!_isRunning)
+        {
+            _archiveReady = true;   // 归档未启用则无需等待
+            return;
+        }
+        var roots = GetTargetDriveRoots();
+        if (roots.Count == 0)
+        {
+            _archiveReady = true;
+            return;
+        }
+
+        Task.Run(() =>
+        {
+            const int maxWaitMs = 30000;
+            var start = Environment.TickCount64;
+            while (Environment.TickCount64 - start < maxWaitMs)
+            {
+                bool allReady = true;
+                foreach (var r in roots)
+                {
+                    try { if (!new DriveInfo(r).IsReady) { allReady = false; break; } }
+                    catch { allReady = false; break; }
+                }
+                if (allReady)
+                {
+                    OnArchiveReady();
+                    return;
+                }
+                Thread.Sleep(500);
+            }
+            Logger.Warn("等待归档目标盘就绪超时（约30秒），归档直接生效");
+            OnArchiveReady();
+        });
+    }
+
+    private void OnArchiveReady()
+    {
+        _archiveReady = true;
+        List<(string Path, bool IsDir)> buffered;
+        lock (_bufferLock)
+        {
+            buffered = _startupBuffer.ToList();
+            _startupBuffer.Clear();
+        }
+        foreach (var (p, isDir) in buffered)
+        {
+            // 释放时再次确认项仍存在（用户可能在此期间已移动/删除）
+            if (isDir ? Directory.Exists(p) : File.Exists(p))
+                Task.Run(() => _operationService.ProcessItem(p, isDir, _config));
+        }
+        Logger.Info(buffered.Count > 0
+            ? $"归档目标盘已就绪，释放启动期缓冲的 {buffered.Count} 个待归档项"
+            : "归档目标盘已就绪，启动期无缓冲项");
+    }
+
+    /// <summary>汇总所有已配置归档目标路径所在的磁盘根（去重），用于启动期就绪探测。</summary>
+    private List<string> GetTargetDriveRoots()
+    {
+        var dirs = new List<string>();
+        if (!string.IsNullOrWhiteSpace(_config.DefaultPath)) dirs.Add(_config.DefaultPath);
+        foreach (var v in _config.TypePaths.Values)
+            if (!string.IsNullOrWhiteSpace(v)) dirs.Add(v);
+        var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in dirs)
+        {
+            try
+            {
+                var r = Path.GetPathRoot(d);
+                if (!string.IsNullOrEmpty(r)) roots.Add(r);
+            }
+            catch { /* 非法路径，忽略 */ }
+        }
+        return roots.ToList();
+    }
+
     private void OnItemReady(string itemPath, bool isDirectory)
     {
+        // 自动归档未启用时直接放过（不进入缓冲/归档流程）
         if (!_isRunning) return;
+
+        // 启动加载期（目标盘尚未就绪）：先缓冲，待盘就绪后再归档，
+        // 避免开机后约十几秒内创建的文件因移动失败而被永久跳过。
+        if (!_archiveReady)
+        {
+            lock (_bufferLock) _startupBuffer.Add((itemPath, isDirectory));
+            Logger.Info($"归档目标盘未就绪，缓冲待归档: {Path.GetFileName(itemPath)}");
+            return;
+        }
+
         Task.Run(() => _operationService.ProcessItem(itemPath, isDirectory, _config));
     }
 
@@ -197,19 +355,19 @@ public class TrayAppContext : ApplicationContext
         OpenLinkageRecords();
     }
 
-    private AppRelocationForm? _relocationForm;
-
     private void OnRelocationClick(object? sender, EventArgs e)
     {
-        if (_relocationForm is { IsDisposed: false })
+        // 软件迁移改为在主窗体内切换显示，不再弹独立窗体（统一入口，与工具栏「软件迁移」按钮一致）
+        if (_linkageForm is { IsDisposed: false })
         {
-            _relocationForm.BringToFront();
-            return;
+            _linkageForm.ShowRelocationPage();
         }
-        _relocationForm = new AppRelocationForm(_config);
-        _relocationForm.FormClosed += (_, _) => _relocationForm = null;
-        _relocationForm.Show();
-        Logger.Info("打开软件迁移主界面");
+        else
+        {
+            OpenLinkageRecords();
+            _linkageForm?.ShowRelocationPage();
+        }
+        Logger.Info("切换进入软件迁移页（主窗体内）");
     }
 
     private void OnRetryCleanupClick(object? sender, EventArgs e)

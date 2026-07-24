@@ -1,5 +1,93 @@
 # 更新日志 (CHANGELOG)
 
+## v2.44 (2026-07-14)
+
+### 改进 (Enhancements)
+
+- **「软件迁移」工具栏新增「删除记录」按钮**：位于「打开目标盘」按钮右侧，红色危险按钮着色，点击后勾选确认即可批量删除选中的迁移历史记录（仅移除记录条目，不触碰磁盘数据）。
+- **「已安装应用」/「已迁移记录」表格新增表头全选复选框**：在复选框列表头绘制勾选方块，点击后全选或取消全选下方所有表行，便于批量操作。版本号 bump 到 v2.44（`藏宝鼠_Setup_v2.44.exe`）。
+
+## v2.42 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复「迁移成功但记录不显示」**：`AppMigrationService` 用独立的 `MigrationHistoryStore` 写盘，界面侧 `_store` 仍持有打开页面时的内存快照，刷新表格读不到新记录，应用仍显示「可迁移」。新增 `Reload()`，在 `RefreshHistory` / `RefreshApps` 时从 `relocation_history.json` 重载。顺带在副标题说明 Junction 透明性：原路径「看起来还有文件」是正常现象（实为指向目标盘的联接）。版本号 bump 到 v2.42（`藏宝鼠_Setup_v2.42.exe`）。
+
+## v2.41 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复 Junction 创建恒失败（迁移真正根因）**：`Junction.Create` 的 `ReparseDataLength` 漏算 MountPoint 头 8 字节，导致 `FSCTL_SET_REPARSE_POINT` 必失败。日志表现为复制成功后「设置重解析点失败，已回滚」（LANDrop / Bandizip / 搞机助手等同症状）。已修正并补充 Win32 错误码日志；同盘与跨盘（Local\Programs → D:）实测通过。
+- **过滤 Package Cache 伪应用**：扫描器用 `DisplayIcon` 回退路径时，把 `ProgramData\Package Cache` / `Local\Package Cache` 里的安装包缓存（VC++ 运行库、.NET SDK 等）当成已安装应用列出；这些不可迁移且会被危险路径拦截。扫描阶段直接剔除 Package Cache 与 ProgramData 项。版本号 bump 到 v2.41（`藏宝鼠_Setup_v2.41.exe`）。
+
+## v2.40 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复「软件迁移每次都失败」**：v2.39 的 `HasExecutable` 只扫安装目录顶层；很多应用把 exe 放在 `bin/` 等子目录，被误判为「数据目录」后走 `FileShare.None` 文件锁预检，再被杀软/ACL 报「拒绝访问」当成占用 → 迁移永远失败。现改为最多下钻 4 层找 exe；占用预检只认共享冲突(32)，不再把拒绝访问(5)当占用；进程路径匹配加边界，避免前缀误伤。
+- **修复「软件迁移页表格底部末行被遮挡」**：状态栏 `Dock=Bottom` 比 `SplitContainer` 更早加入控件树，Fill 先占满剩余区后 Bottom 叠在表格底上，末行永久被挡。调整 Add 顺序，让 Bottom/Top 先布局再给 Fill 剩余空间。版本号 bump 到 v2.40（`藏宝鼠_Setup_v2.40.exe`）。
+
+## v2.39 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复 v2.38 迁移每次失败**：`HasExecutable` 逻辑反写（需扫到 500+ 个 exe 才判定为应用目录），正常应用被误判为数据目录并误报占用。改为顶层找到首个 exe 即返回 true。
+- **修复卸载后托盘进程仍驻留**：`setup.iss` 新增 `InitializeUninstall`，卸载前检测并强制结束 `TreasureMouse.exe`。版本号 bump 到 v2.39（`藏宝鼠_Setup_v2.39.exe`）。
+
+## v2.38 (2026-07-14)
+
+### 改进 (Improvements)
+
+- **移植 Viap 迁移前预检**：危险路径分级拦截（BLOCKED/WARNING）+ 占用预检（进程 exe 路径匹配 / 数据目录文件锁）。版本号 bump 到 v2.38（`藏宝鼠_Setup_v2.38.exe`）。
+
+## v2.37 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复软件迁移「半迁移残局」+ 结果不可见**：原逻辑对复制失败的文件「静默跳过」(`skipped++`)，而完整性校验条件是 `大小不符 && skipped==0`，只要 `skipped>0` 就放行继续迁移——于是源被搬走、目标却残缺、且无记录，用户“不知道算成功还是失败”。修复：复制失败的任意文件（含目录枚举失败）一律判为失败，源保持原样并彻底清理已复制的目标（新增 `DeleteDirRobust`：去只读属性+重试，确保残片能被删掉），杜绝半迁移。
+- **新增迁移/恢复结果汇总弹窗**：批量操作结束后用 `MessageBox` 清晰列出每个应用的成功/失败与原因（如“N 个文件复制失败：可能被占用/无权限”），成败同时写入日志（`[迁移] 成功/失败`）。不再仅依赖一闪而过的状态栏。版本号 bump 到 v2.37（`藏宝鼠_Setup_v2.37.exe`）。
+
+## v2.36 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复安装后「立即运行」报错 code 740（请求的操作需要提升）**：v2.35 给 exe 加了 `requireAdministrator` 清单后，Inno Setup 的 `[Run]` 段默认用 `CreateProcess` 拉起程序（非提权令牌），遇到需提权的 exe 直接报 `CreateProcess failed; code 740`。在 `[Run]` 条目加上 `shellexec` 标志，让安装器改用 `ShellExecute` 启动，自动遵循清单完成提权（安装器本身已管理员运行则静默继承，否则弹 UAC）。版本号 bump 到 v2.36（`藏宝鼠_Setup_v2.36.exe`）。
+
+## v2.35 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复「已以管理员启动却仍提示需要管理员权限」**：原 `AdminHelper.IsRunningAsAdmin()` 用 `WindowsPrincipal.IsInRole(Administrator)` 判定，在部分提权路径（尤其是程序无清单、靠右键/runas 提权）下会误判为非管理员，导致迁移页反复弹出“需要管理员权限”提示条。改为用 P/Invoke `GetTokenInformation(TokenElevation)` 直接查询进程令牌的提权标志，结果最可靠。
+- **默认以管理员身份启动**：新增 `app.manifest`，将 `requestedExecutionLevel` 设为 `requireAdministrator`，并接入 csproj 的 `ApplicationManifest`。此后双击快捷方式、开始菜单、开机自启均会自动触发提权，软件迁移不再依赖手动“以管理员身份运行”。版本号 bump 到 v2.35（`藏宝鼠_Setup_v2.35.exe`）。
+
+## v2.34 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **修复「点击快捷方式/再次启动无反应」**：程序关闭主窗体后仍驻留系统托盘（单实例 `Mutex` 一直持有）。此前再次点击桌面/开始菜单快捷方式时，新进程检测到互斥锁已存在就直接 `return` 静默退出，导致主页面打不开、毫无反应。现改为：第二个进程通过命名事件 `TreasureMouse_ShowEvent` 通知已有实例，由已有实例在 UI 线程把主窗体还原并置前（不存在则重新打开）。`Program.cs` 负责事件 Signal，`AppContext.cs` 起后台线程监听并在 UI 线程执行 `ShowMainWindow()`。版本号 bump 到 v2.34（`藏宝鼠_Setup_v2.34.exe`）。
+
+## v2.33 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **安装前检测程序运行（安装器行为改进）**：新增 `setup.iss` 的 `[Code]` 段，`InitializeSetup` 通过 WMI `Win32_Process` 查询 `TreasureMouse.exe` 是否在运行。若正在运行，安装开始前即弹中文提示「请先完全退出程序（包括关闭右下角托盘图标）」并中止安装，避免文件被占用时弹出 Inno 的 “The following applications are using files…” 自动关闭对话框。版本号 bump 到 v2.33 以区分安装包（`藏宝鼠_Setup_v2.33.exe`）。程序本体逻辑未变。
+
+## v2.32 (2026-07-14)
+
+### 修复 (Fixes)
+
+- **安装包修复（仅打包层，程序逻辑同 v2.31）**：① 修复「无法选择安装路径」——`setup.iss` 未设 `DisableDirPage`，默认 `auto` 在单分区机器会隐藏目录选择页，改为 `DisableDirPage=no` 强制显示；② 修复「安装卡死」——`Compression` 由 `lzma2/ultra64`（64MB 字典）降为 `lzma2/max`，避免解压数百个 .NET DLL 时过慢、易被杀软实时扫描拖成假死。另加 `SetupLogging=yes` 便于排错。版本号 bump 到 v2.32 仅用于区分安装包文件名（`藏宝鼠_Setup_v2.32.exe`）。
+
+## v2.31 (2026-07-14)
+
+### 新功能 (Features)
+
+- **发布脚本自动递增小版本号**：新增 `build_release.ps1`，一键完成「递增小版本号（如 v2.30 → v2.31）→ self-contained 发布 → Inno Setup 打包」。版本号在三处自动同步：`DesktopStorageManager.csproj`（Version/FileVersion/AssemblyVersion）、`setup.iss`（`#define MyAppVersion` 与 `OutputBaseFilename`）、`LinkageRecordsForm.cs` 界面标题文本。支持 `-NoBump` 参数跳过递增、仅重新构建打包。
+
+### 修复 (Fixes)
+
+- **修复软件迁移「半迁移残局」**：旧逻辑在复制源到目标后，第 6 步用 `Directory.Move` 移动源目录（系统目录如 `C:\Program Files (x86)\...` 需管理员权限），以普通权限运行时抛 `Access is denied`，异常被外层 catch 吞掉且不回滚，留下「目标已复制、源仍原样、无软链接、无记录」的半迁移残局。现改为：① 事务性迁移，内层捕获移动失败并清理目标、清晰报错，任意失败均经 `RollbackOnFailure` 兜底回滚，绝不留半迁移状态；② 进入「软件迁移」页时检测管理员权限（移动系统目录 + 创建 NTFS 重解析点都需提权），非管理员显示黄色提示条并禁用「迁移/恢复」按钮，提供「以管理员身份运行」按钮（经 `AdminHelper.RestartAsAdmin("--migrate")` 提权重启且自动打开迁移页，重启前释放单实例互斥锁以免冲突）。
+
 ## v2.30 (2026-07-13)
 
 ### 修复 (Fixes)

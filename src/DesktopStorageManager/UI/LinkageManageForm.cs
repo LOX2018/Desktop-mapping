@@ -11,6 +11,8 @@ public class LinkageManageForm : Form
 {
     private readonly ShortcutIndexStore _store;
     private readonly Action? _onChanged;
+    /// <summary>内嵌到主窗体时，点「关闭」触发此事件切回主页面（取代独立窗体的 Close）。</summary>
+    public event EventHandler? RequestReturn;
     private readonly OperationService _op = new();
     private readonly string _desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     private DataGridView _dgv = null!;
@@ -54,8 +56,8 @@ public class LinkageManageForm : Form
         btnCleanupMissing.Click += (_, _) => CleanupMissingShortcuts();
         var btnRefresh = MakeBtn("刷新");
         btnRefresh.Click += (_, _) => RefreshGrid();
-        var btnClose = MakeBtn("关闭");
-        btnClose.Click += (_, _) => Close();
+        var btnClose = MakeBtn("关闭", true);
+        btnClose.Click += (_, _) => RequestReturn?.Invoke(this, EventArgs.Empty);
         toolStrip.Controls.AddRange(new Control[] { btnSelectAll, btnInvert, btnDelete, btnUndo, btnCleanupMissing, btnRefresh, btnClose });
 
         // 表格（首列为勾选列，其余只读）

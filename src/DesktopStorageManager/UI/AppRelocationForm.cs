@@ -21,12 +21,17 @@ public class AppRelocationForm : Form
     private DataGridView _appGrid = null!;
     private DataGridView _histGrid = null!;
     private ProgressBar _progress = null!;
+    private Button _btnMigrate = null!;
+    private Button _btnRestore = null!;
+    private Panel _adminPanel = null!;
     private Label _lblStatus = null!;
     private FlowLayoutPanel _filterBar = null!;
     private Label _subTitle = null!;
     private SplitContainer _split = null!;
     private bool _userMovedSplitter;
     private bool _suppressSplitterMoved;   // 程序自动设定分隔条时抑制「用户拖动」判定
+    private readonly List<(string Msg, bool Ok)> _batchResults = new();  // 批量操作的结果，用于结束弹窗汇总
+    private readonly Dictionary<DataGridView, bool> _gridSelectAll = new(); // 各表格的全选复选框状态
 
     /// <summary>点击"返回主页面"按钮时触发</summary>
     public event EventHandler? RequestReturn;
@@ -35,13 +40,58 @@ public class AppRelocationForm : Form
     {
         _config = config;
         InitializeComponent();
-        Load += (_, _) => RefreshAll();
-        // 在 Shown（布局完成后）设定主次比例，避免 Load 阶段设置被后续布局覆盖
+        Load += (_, _) =>
+        {
+            Logger.Info("[迁移] Load 事件触发");
+            // 关键修复：本窗体既可作为独立窗体（托盘「软件迁移」）打开，
+            // 也作为 LinkageRecordsForm 的内嵌子页（TopLevel=false）打开。
+            // 内嵌子窗体的 Shown 事件【不会触发】，故初始化放 Load（两种宿主都触发）。
+            // 迁移记录刷新【最优先且独立】，不依赖布局/扫描；即便 InitChrome/RefreshApps
+            // 异常，记录表格也必然渲染，避免「表格空白」。
+            try { RefreshHistory(); }
+            catch (Exception ex) { Logger.Error("[迁移] Load-RefreshHistory 异常", ex); }
+            try { InitChrome(); }
+            catch (Exception ex) { Logger.Error("[迁移] Load-InitChrome 异常", ex); }
+            try { RefreshApps(); }
+            catch (Exception ex) { Logger.Error("[迁移] Load-RefreshApps 异常", ex); }
+
+            // 防御：部分宿主（如内嵌 TopLevel=false 子窗体）在 Load 时控件尚未完成布局，
+            // 此时添加的网格行可能未及时绘制、且后续无重绘而长期空白。
+            // BeginInvoke 把刷新推迟到本帧布局完成后执行，确保记录行真正可见。
+            this.BeginInvoke(new Action(() =>
+            {
+                try { RefreshHistory(); }
+                catch (Exception ex) { Logger.Error("[迁移] BeginInvoke-RefreshHistory 异常", ex); }
+            }));
+        };
+        // 独立窗体在 Load 时尺寸可能尚未最终确定，Shown 阶段再补一次（幂等）。
+        // 内嵌子窗体 Shown 不触发，已由 Load 覆盖，无妨。
         Shown += (_, _) =>
         {
-            ApplyDefaultSplit();
-            UpdatePublisherColumn(); // 小窗首次打开即按宽度决定「发布商」列显隐
+            try { InitChrome(); }
+            catch (Exception ex) { Logger.Error("[迁移] Shown-InitChrome 异常", ex); }
+            // 布局稳定后再确保记录渲染一次（防御 Load 阶段控件尚未就绪导致未绘制）
+            try { RefreshHistory(); }
+            catch (Exception ex) { Logger.Error("[迁移] Shown-RefreshHistory 异常", ex); }
         };
+        // 每次窗体被激活/切入前台都刷新一次历史：覆盖内嵌子窗体切回、独立窗体重新聚焦等
+        // 场景，确保「软件迁移」页任何一次可见都必然刷新记录，杜绝空白。
+        this.Activated += (_, _) =>
+        {
+            try { RefreshHistory(); }
+            catch (Exception ex) { Logger.Error("[迁移] Activated-RefreshHistory 异常", ex); }
+        };
+    }
+
+    /// <summary>
+    /// 布局与权限初始化：设定主次面板比例、按窗口状态决定「发布商」列显隐、按管理员权限决定提示条。
+    /// 原先仅挂在 Shown 上，内嵌（TopLevel=false）子窗体不会触发 Shown，故移到 Load 也调用。
+    /// </summary>
+    private void InitChrome()
+    {
+        ApplyDefaultSplit();
+        UpdatePublisherColumn(); // 小窗首次打开即按宽度决定「发布商」列显隐
+        ApplyAdminState();       // 依据管理员权限决定提示条与按钮可用性
     }
 
     private void InitializeComponent()
@@ -71,9 +121,10 @@ public class AppRelocationForm : Form
             Location = new Point(76, 14),
             AutoSize = true
         };
+        // 副标题说明 Junction 透明性，避免用户误以为「原路径还有文件 = 没迁走」
         _subTitle = new Label
         {
-            Text = "把应用安装/存储目录搬到非系统盘，原路径以 Junction 透明指回，程序无感知",
+            Text = "数据搬到目标盘后，原路径变为 Junction（看起来仍像文件夹，实为指向目标）。列表「已迁移记录」可一键恢复",
             Font = Theme.FontSubtitle,
             ForeColor = Color.White,
             Location = new Point(76, 46),
@@ -91,16 +142,19 @@ public class AppRelocationForm : Form
         btnReturnReloc.Click += (_, _) => RequestReturn?.Invoke(this, EventArgs.Empty);
         var btnScan = MakeToolBtn("扫描应用");
         btnScan.Click += (_, _) => RefreshApps();
-        var btnMigrate = MakeToolBtn("迁移选中");
-        btnMigrate.Click += (_, _) => MigrateSelected();
-        var btnRestore = MakeToolBtn("恢复选中");
-        btnRestore.Click += (_, _) => RestoreSelected();
+        _btnMigrate = MakeToolBtn("迁移选中");
+        _btnMigrate.Click += (_, _) => MigrateSelected();
+        _btnRestore = MakeToolBtn("恢复选中");
+        _btnRestore.Click += (_, _) => RestoreSelected();
         var btnTarget = MakeToolBtn("设置迁移目标…");
         btnTarget.Click += (_, _) => PickRelocationPath();
         btnTarget.Width = 130; // 完整显示按钮功能描述
         var btnOpen = MakeToolBtn("打开目标盘");
         btnOpen.Click += (_, _) => OpenTarget();
-        toolFlow.Controls.AddRange(new Control[] { btnReturnReloc, btnScan, btnMigrate, btnRestore, btnTarget, btnOpen });
+        var btnDeleteRecord = MakeToolBtn("删除记录");
+        Theme.StyleDangerButton(btnDeleteRecord);
+        btnDeleteRecord.Click += (_, _) => DeleteSelected();
+        toolFlow.Controls.AddRange(new Control[] { btnReturnReloc, btnScan, _btnMigrate, _btnRestore, btnTarget, btnOpen, btnDeleteRecord });
         toolCard.Controls.Add(toolFlow);
 
         // ===== 安装位置筛选条 =====
@@ -177,6 +231,10 @@ public class AppRelocationForm : Form
         botPanel.Controls.Add(botTitle);
         _split.Panel2.Controls.Add(botPanel);
 
+        // 为两个表格的复选框列表头添加全选复选框
+        SetupSelectAllHeader(_appGrid);
+        SetupSelectAllHeader(_histGrid);
+
         // ===== 底部状态 + 进度 =====
         var statusPanel = new Panel { Dock = DockStyle.Bottom, Height = 40, BackColor = Theme.Surface, Padding = new Padding(12, 6, 12, 6) };
         _progress = new ProgressBar { Dock = DockStyle.Top, Height = 6, Style = ProgressBarStyle.Continuous, Visible = false };
@@ -186,9 +244,56 @@ public class AppRelocationForm : Form
         // 进度条覆盖在状态栏顶部
         _progress.Dock = DockStyle.Top;
 
-        Controls.Add(statusPanel);
+        // ===== 管理员权限提示条（非管理员时显示，禁用迁移/恢复）=====
+        _adminPanel = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 42,
+            BackColor = Color.FromArgb(255, 244, 206),
+            Padding = new Padding(10, 0, 10, 0),
+            Visible = false
+        };
+        var adminFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty
+        };
+        var adminLbl = new Label
+        {
+            Text = "⚠ 软件迁移需管理员权限（移动系统目录并创建软链接）。当前为普通权限，迁移/恢复已禁用。",
+            Font = Theme.FontBase(9F),
+            ForeColor = Color.FromArgb(120, 80, 0),
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 11, 8, 0)
+        };
+        var btnElevate = new Button
+        {
+            Text = "以管理员身份运行",
+            Size = new Size(132, 26),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(22, 119, 255),
+            ForeColor = Color.White,
+            Margin = new Padding(0, 8, 0, 0),
+            Cursor = Cursors.Hand
+        };
+        btnElevate.FlatAppearance.BorderSize = 0;
+        btnElevate.Click += (_, _) => ElevateAndRestart();
+        adminFlow.Controls.Add(adminLbl);
+        adminFlow.Controls.Add(btnElevate);
+        _adminPanel.Controls.Add(adminFlow);
+
+        // Dock 布局顺序关键：必须先 Add Fill，再 Add Bottom/Top。
+        // WinForms 按 z-order 从前到后布局，后 Add 的控件先处理并缩小剩余区域；
+        // 若先 Add statusPanel 再 Add _split，Fill 会占满整块剩余区，Bottom 状态栏会叠在
+        // SplitContainer 底部，把两个表格的末行永久挡住。
         Controls.Add(_split);
+        Controls.Add(statusPanel);
         Controls.Add(_filterBar);
+        Controls.Add(_adminPanel);
         Controls.Add(toolCard);
         Controls.Add(header);
 
@@ -279,6 +384,37 @@ public class AppRelocationForm : Form
         else if (_split.SplitterDistance < minP1) _split.SplitterDistance = minP1;
     }
 
+    /// <summary>
+    /// 依据当前进程是否管理员，决定是否显示「需要管理员权限」提示条并启用迁移/恢复按钮。
+    /// 软件迁移必须管理员：移动系统目录 + 创建 NTFS 重解析点（Junction）都要求提权，
+    /// 否则会在移动源目录时抛 Access is denied 而根本无法迁移。
+    /// </summary>
+    private void ApplyAdminState()
+    {
+        bool admin = AdminHelper.IsRunningAsAdmin();
+        _adminPanel.Visible = !admin;
+        _btnMigrate.Enabled = admin;
+        _btnRestore.Enabled = admin;
+    }
+
+    /// <summary>
+    /// 以管理员身份重启本程序并打开「软件迁移」页。重启前先释放单实例互斥锁，
+    /// 确保提权后的新进程能正常获取锁；随后退出当前（非管理员）实例。
+    /// </summary>
+    private void ElevateAndRestart()
+    {
+        if (AdminHelper.RestartAsAdmin("--migrate"))
+        {
+            Program.ReleaseSingleInstance();
+            Application.Exit();
+        }
+        else
+        {
+            MessageBox.Show("无法以管理员身份启动。请手动右键「藏宝鼠」程序，选择「以管理员身份运行」，再使用软件迁移。",
+                "软件迁移", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
     private static Button MakeToolBtn(string text)
     {
         var btn = new Button
@@ -337,16 +473,77 @@ public class AppRelocationForm : Form
         return grid;
     }
 
+    // ---------- 表头全选复选框 ----------
+    /// <summary>
+    /// 为指定表格的复选框列表头挂接绘制与点击事件，实现表头复选框全选/取消全选所有行。
+    /// </summary>
+    private void SetupSelectAllHeader(DataGridView grid)
+    {
+        _gridSelectAll[grid] = false;
+        grid.Paint += (_, e) => PaintSelectAllHeader(grid, e.Graphics);
+        grid.CellMouseClick += (_, e) => OngridSelectAllHeaderMouseClick(grid, e);
+    }
+    private void PaintSelectAllHeader(DataGridView grid, Graphics g)
+    {
+        if (!_gridSelectAll.TryGetValue(grid, out var all) || grid.Columns.Count == 0) return;
+        var col = grid.Columns[0];
+        var rect = grid.GetCellDisplayRectangle(col.Index, -1, false);
+        if (rect.Width <= 0 || rect.Height <= 0) return;
+        const int boxSize = 14;
+        int x = rect.X + (rect.Width - boxSize) / 2;
+        int y = rect.Y + (rect.Height - boxSize) / 2;
+        g.FillRectangle(new SolidBrush(Color.FromArgb(250, 250, 250)), x, y, boxSize, boxSize);
+        using var pen = new Pen(Theme.Border);
+        g.DrawRectangle(pen, x, y, boxSize, boxSize);
+        if (all)
+        {
+            // 绘制对勾
+            using var checkPen = new Pen(Theme.Primary, 2);
+            g.DrawLine(checkPen, x + 3, y + 7, x + 6, y + 10);
+            g.DrawLine(checkPen, x + 6, y + 10, x + 11, y + 4);
+        }
+    }
+    private void OngridSelectAllHeaderMouseClick(DataGridView grid, DataGridViewCellMouseEventArgs e)
+    {
+        if (e.RowIndex != -1 || e.ColumnIndex != 0) return;
+        var rect = grid.GetCellDisplayRectangle(e.ColumnIndex, -1, false);
+        if (!rect.Contains(e.Location)) return;
+        // 取出各行原本勾选的复选框状态，只要有一行未勾选就视为「全选」；
+        // 只有全部都勾了才「取消全选」。
+        bool currentlyAll = true;
+        foreach (DataGridViewRow row in grid.Rows)
+        {
+            if (row.Cells[0].Value is not true) { currentlyAll = false; break; }
+        }
+        bool target = !currentlyAll;
+        _gridSelectAll[grid] = target;
+        grid.InvalidateCell(0, -1);
+        SuspendLayout();
+        foreach (DataGridViewRow row in grid.Rows)
+        {
+            row.Cells[0].Value = target;
+        }
+        ResumeLayout();
+    }
+
     // ---------- 数据刷新 ----------
 
     private void RefreshAll()
     {
-        RefreshApps();
-        RefreshHistory();
+        // 先渲染迁移记录：只依赖本地 JSON，稳定且快速。原先 RefreshApps 排在前面，
+        // 而 RefreshApps 中的 BuildDriveFilters/RenderApps/SetStatus 不在 try/catch 内，
+        // 开机后 AppScanner.Scan() 若因环境异常抛错会中断整个 RefreshAll，
+        // 导致 RefreshHistory 不执行、迁移记录表格空白。现改为记录优先且各自独立 try/catch。
+        try { RefreshHistory(); }
+        catch (Exception ex) { Logger.Error("刷新迁移记录失败", ex); }
+
+        try { RefreshApps(); }
+        catch (Exception ex) { Logger.Error("刷新已安装应用失败", ex); }
     }
 
     private void RefreshApps()
     {
+        _store.Reload(); // 同步「已迁移」状态标记
         try
         {
             _apps = AppScanner.Scan();
@@ -456,8 +653,11 @@ public class AppRelocationForm : Form
 
     private void RefreshHistory()
     {
+        _store.Reload(); // 与 Migrate/Restore 侧独立 Store 写盘对齐
+        var all = _store.GetAll();
+        Logger.Info($"[迁移] RefreshHistory 读到记录数={all.Count}");
         _histGrid.Rows.Clear();
-        foreach (var r in _store.GetAll())
+        foreach (var r in all)
         {
             var row = new DataGridViewRow();
             row.CreateCells(_histGrid, false, r.Name, r.OriginalPath, r.TargetPath,
@@ -467,9 +667,35 @@ public class AppRelocationForm : Form
             if (!r.Active) row.DefaultCellStyle.ForeColor = Theme.TextTertiary;
             _histGrid.Rows.Add(row);
         }
+        Logger.Info($"[迁移] RefreshHistory 已添加行数={_histGrid.Rows.Count}");
     }
 
     // ---------- 操作 ----------
+
+    /// <summary>
+    /// 删除「已迁移记录」中勾选的历史记录（仅移除记录，不触碰磁盘数据）。
+    /// </summary>
+    private void DeleteSelected()
+    {
+        var recs = new List<MigrationRecord>();
+        foreach (DataGridViewRow row in _histGrid.Rows)
+        {
+            if (row.Cells["colChkH"].Value is true && row.Tag is MigrationRecord r)
+                recs.Add(r);
+        }
+        if (recs.Count == 0)
+        {
+            MessageBox.Show("请勾选要删除的迁移记录。", "删除记录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        var res = MessageBox.Show(
+            $"确定要删除选中的 {recs.Count} 条迁移记录吗？\n\n仅删除记录条目，不会删除磁盘上的文件或 Junction。",
+            "删除记录", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (res != DialogResult.Yes) return;
+        foreach (var r in recs) _store.Remove(r.Id);
+        RefreshHistory();
+        SetStatus($"已删除 {recs.Count} 条迁移记录");
+    }
 
     private void MigrateSelected()
     {
@@ -493,19 +719,50 @@ public class AppRelocationForm : Form
             "软件迁移", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (res != DialogResult.Yes) return;
 
+        // ---- 迁移前危险路径预检（对应 viap 的 check_dangerous_path）----
+        // BLOCKED 绝对拦截（系统/驱动/浏览器核心）；WARNING 弹确认，用户可取消跳过。
+        _batchResults.Clear();
+        var toMigrate = new List<InstalledApp>();
+        foreach (var app in targets)
+        {
+            var (lvl, reason) = AppMigrationService.CheckDangerousPath(app.InstallLocation, app.Name);
+            if (lvl == DangerLevel.Blocked)
+            {
+                RecordResult($"已跳过（{reason}）：{app.Name}", false);
+                continue;
+            }
+            if (lvl == DangerLevel.Warning)
+            {
+                var wr = MessageBox.Show(
+                    $"「{app.Name}」{reason}，仍要迁移吗？\n建议在确认该软件已关闭、数据可重新指向后再继续。",
+                    "高危路径确认", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (wr != DialogResult.Yes)
+                {
+                    RecordResult($"已跳过（用户取消高危迁移）：{app.Name}", false);
+                    continue;
+                }
+            }
+            toMigrate.Add(app);
+        }
+        if (toMigrate.Count == 0)
+        {
+            ShowBatchSummary();
+            return;
+        }
+
         SetBusy(true);
         Task.Run(() =>
         {
-            foreach (var app in targets)
+            foreach (var app in toMigrate)
             {
                 var svc = new AppMigrationService();
                 svc.Progress += OnProgress;
                 svc.Completed += OnOneCompleted;
                 try { svc.Migrate(app.Name, app.InstallLocation, _config.RelocationPath, CancellationToken.None); }
-                catch (Exception ex) { Logger.Error("迁移线程异常", ex); }
+                catch (Exception ex) { Logger.Error("迁移线程异常", ex); RecordResult($"迁移异常：{app.Name}（{ex.Message}）", false); }
                 finally { svc.Progress -= OnProgress; svc.Completed -= OnOneCompleted; }
             }
-            Invoke(() => { SetBusy(false); RefreshAll(); });
+            Invoke(() => { SetBusy(false); RefreshAll(); ShowBatchSummary(); });
         });
     }
 
@@ -527,6 +784,7 @@ public class AppRelocationForm : Form
             "恢复迁移", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (res != DialogResult.Yes) return;
 
+        _batchResults.Clear();
         SetBusy(true);
         Task.Run(() =>
         {
@@ -536,10 +794,10 @@ public class AppRelocationForm : Form
                 svc.Progress += OnProgress;
                 svc.Completed += OnOneCompleted;
                 try { svc.Restore(rec, CancellationToken.None); }
-                catch (Exception ex) { Logger.Error("恢复线程异常", ex); }
+                catch (Exception ex) { Logger.Error("恢复线程异常", ex); RecordResult($"恢复异常：{rec.Name}（{ex.Message}）", false); }
                 finally { svc.Progress -= OnProgress; svc.Completed -= OnOneCompleted; }
             }
-            Invoke(() => { SetBusy(false); RefreshAll(); });
+            Invoke(() => { SetBusy(false); RefreshAll(); ShowBatchSummary(); });
         });
     }
 
@@ -577,6 +835,42 @@ public class AppRelocationForm : Form
         _lblStatus.Text = message;
         _progress.Visible = false;
         _progress.Value = 0;
+        RecordResult(message, success);
+    }
+
+    /// <summary>线程安全地记录一条迁移/恢复结果（供结束时的汇总弹窗使用）。</summary>
+    private void RecordResult(string message, bool success)
+    {
+        lock (_batchResults) _batchResults.Add((message, success));
+    }
+
+    /// <summary>
+    /// 批量操作结束后，用弹窗清晰告知用户成功/失败汇总，避免只看一闪而过的状态栏而不知结果。
+    /// </summary>
+    private void ShowBatchSummary()
+    {
+        List<(string Msg, bool Ok)> results;
+        lock (_batchResults)
+        {
+            results = _batchResults.ToList();
+            _batchResults.Clear();
+        }
+        if (results.Count == 0)
+        {
+            MessageBox.Show("未执行任何迁移/恢复操作。", "软件迁移", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        int ok = results.Count(r => r.Ok);
+        int fail = results.Count - ok;
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"本次共处理 {results.Count} 个：成功 {ok} 个，失败 {fail} 个。");
+        sb.AppendLine();
+        foreach (var r in results)
+            sb.AppendLine($"{(r.Ok ? "✔ " : "✘ ")}{r.Msg}");
+        if (fail > 0)
+            sb.AppendLine("\n失败项通常因文件被占用/无权限（请关闭占用程序后重试），或源正在被其它进程使用。");
+        MessageBox.Show(sb.ToString(), fail == 0 ? "软件迁移完成" : "软件迁移结果",
+            MessageBoxButtons.OK, fail == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
     }
 
     private void SetBusy(bool busy)

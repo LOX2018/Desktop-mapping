@@ -1,5 +1,5 @@
 using DesktopStorageManager.Config;
-using Microsoft.Win32;
+using DesktopStorageManager.Utils;
 
 namespace DesktopStorageManager.UI;
 
@@ -219,7 +219,8 @@ public class SettingsForm : Form
     private void SettingsForm_Load(object? sender, EventArgs e)
     {
         chkEnabled.Checked = _config.IsEnabled;
-        chkAutoStart.Checked = _config.AutoStart;
+        // 自启实际由任务计划程序控制，勾选框以任务真实状态为准，避免与 config 默认值脱节
+        chkAutoStart.Checked = AutoStartHelper.IsEnabled();
         nudRetries.Value = _config.MaxRetries;
         txtDefaultPath.Text = _config.DefaultPath;
 
@@ -418,10 +419,23 @@ public class SettingsForm : Form
 
     private static void UpdateAutoStart(bool enable)
     {
-        const string runKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string appName = "DesktopStorageManager";
-        using var key = Registry.CurrentUser.CreateSubKey(runKey);
-        if (enable) key.SetValue(appName, $"\"{Application.ExecutablePath}\"");
-        else key.DeleteValue(appName, false);
+        // 走 Windows 任务计划程序（登录时/最高权限），免 UAC 无感自启；
+        // 不再写 HKCU\Run（管理员程序从 Run 启动必弹 UAC，开机那一瞬没点"是"就静默失败）。
+        var exePath = Application.ExecutablePath;
+        var tempHot = Path.Combine(Path.GetTempPath(), "TreasureMouseHot");
+        if (enable)
+        {
+            // 关键防护：Debug 热加载临时副本路径一律不写入自启（v2.48 前真实事故）
+            if (exePath.StartsWith(tempHot, StringComparison.OrdinalIgnoreCase))
+            {
+                Logger.Info($"[自启] 当前运行于热加载临时副本，跳过写入自启任务: {exePath}");
+                return;
+            }
+            AutoStartHelper.Enable(exePath);
+        }
+        else
+        {
+            AutoStartHelper.Disable();
+        }
     }
 }

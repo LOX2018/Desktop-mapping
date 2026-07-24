@@ -209,6 +209,14 @@ public class DesktopWatcher : IDisposable
             _cleanupRetryTimer.Dispose();
             _cleanupRetryTimer = null;
         }
+        // 停止批量收口计时器并清空待发批次
+        if (_batchTimer != null)
+        {
+            _batchTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            _batchTimer.Dispose();
+            _batchTimer = null;
+        }
+        _readyBatch.Clear();
         Logger.Info("桌面监听已停止");
     }
 
@@ -848,7 +856,6 @@ public class DesktopWatcher : IDisposable
         lock (_lock)
         {
             _pendingReady.Remove(path);
-            _processedPaths.Add(path);
             _trackedDefaultItems.Remove(path); // 清理跟踪
         }
 
@@ -869,7 +876,10 @@ public class DesktopWatcher : IDisposable
                 }
 
                 Logger.Info($"项就绪: {Path.GetFileName(path)} ({(isDir ? "文件夹" : "文件")})");
-                ItemReady?.Invoke(path, isDir);
+                // 不直接回调，而是入批：等待一小段静默窗口（BurstSettleMs）后统一处理。
+                // 这样解压/批量落地产生的一连串文件不会被“落一个搬一个”，而是整体稳定后一起处理，
+                // 避免“解压到一半就被挪走、剩余文件解压失败”（见 OnCreated/OnItemStable 调用方）。
+                EnqueueReady(path, isDir);
             }
             catch (Exception ex)
             {
@@ -878,27 +888,66 @@ public class DesktopWatcher : IDisposable
         });
     }
 
+    // ========== 批量收口（避免解压/批量落地时“落一个搬一个”） ==========
+
+    /// <summary>静默窗口（毫秒）：期间若持续有新项就绪则不断重置，直到“风平浪静”再统一回调。</summary>
+    private const int BurstSettleMs = 1200;
+
+    private readonly Dictionary<string, bool> _readyBatch = new();
+    private System.Threading.Timer? _batchTimer;
+
+    private void EnqueueReady(string path, bool isDir)
+    {
+        lock (_readyBatch)
+        {
+            _readyBatch[path] = isDir;
+            _batchTimer ??= new System.Threading.Timer(_ => FlushReadyBatch(), null, Timeout.Infinite, Timeout.Infinite);
+            // 每有新项就绪就重置静默窗口，确保整批稳定后才触发
+            _batchTimer.Change(BurstSettleMs, Timeout.Infinite);
+        }
+    }
+
+    private void FlushReadyBatch()
+    {
+        Dictionary<string, bool> batch;
+        lock (_readyBatch)
+        {
+            batch = new Dictionary<string, bool>(_readyBatch);
+            _readyBatch.Clear();
+        }
+        foreach (var kv in batch)
+        {
+            if (_processedPaths.Contains(kv.Key)) continue;
+            try { ItemReady?.Invoke(kv.Key, kv.Value); }
+            catch (Exception ex) { Logger.Error($"就绪回调异常: {kv.Key}", ex); }
+            finally { lock (_lock) { _processedPaths.Add(kv.Key); } } // 真正回调后再标记已处理，避免 FlushReadyBatch 提前跳过（v2.50/51 回归：原先在 OnItemStable 提前 Add 导致永远跳过）
+        }
+    }
+
     // ========== 稳定性检测（等待写入/解压完成） ==========
 
     /// <summary>轮询间隔（毫秒）</summary>
-    private const int StablePollIntervalMs = 500;
+    private const int StablePollIntervalMs = 600;
 
-    /// <summary>需要连续多少次快照一致才判定为稳定</summary>
-    private const int RequiredStableChecks = 2;
+    /// <summary>需要连续多少次快照一致才判定为稳定（提高以避开解压时的短暂停顿误判）</summary>
+    private const int RequiredStableChecks = 3;
 
-    /// <summary>最长等待时间（毫秒），防止无限等待；超时后尽力放行</summary>
-    private const int MaxStableWaitMs = 10 * 60 * 1000;
+    /// <summary>最长等待时间（毫秒）。已从 10 分钟大幅缩短到 90 秒：旧值会让开机后
+    /// 桌面被 OneDrive/Defender/索引器持续触碰元数据的文件夹“永远不稳定”，从而等满 10 分钟，
+    /// 表现为“开机后约 10 分钟都无法自动挪动”。超时仍尽力放行，避免彻底卡死。</summary>
+    private const int MaxStableWaitMs = 90 * 1000;
 
     /// <summary>
     /// 等待项真正稳定（写入/解压完成）后返回 true。
-    /// 文件夹：递归内容（文件数 + 总大小 + 最新修改时间）在连续检测中保持不变。
+    /// 文件夹：递归内容（文件数 + 总大小）在连续检测中保持不变。注意：不再比较“最新修改时间”，
+    /// 否则开机后 OneDrive/Defender/索引器持续触碰文件元数据会让快照永远不一致、等满超时。
     /// 文件：可以独占打开（未被其他进程占用写入）。
     /// </summary>
     private bool WaitUntilStable(string path, bool isDir)
     {
         var start = Environment.TickCount64;
         int stableCount = 0;
-        (int count, long size, long ticks) last = (-1, -1, -1);
+        (int count, long size) last = (-1, -1);
 
         while (Environment.TickCount64 - start < MaxStableWaitMs)
         {
@@ -944,13 +993,12 @@ public class DesktopWatcher : IDisposable
     }
 
     /// <summary>
-    /// 递归统计文件夹内容快照：(文件数, 总字节数, 最新修改时间 Ticks)
+    /// 递归统计文件夹内容快照：(文件数, 总字节数)。不含修改时间，避免元数据触碰误判为“持续变动”。
     /// </summary>
-    private static (int count, long size, long ticks) GetFolderSnapshot(string dir)
+    private static (int count, long size) GetFolderSnapshot(string dir)
     {
         int count = 0;
         long size = 0;
-        long maxTicks = 0;
 
         foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
         {
@@ -959,16 +1007,14 @@ public class DesktopWatcher : IDisposable
                 var fi = new FileInfo(file);
                 count++;
                 size += fi.Length;
-                var t = fi.LastWriteTimeUtc.Ticks;
-                if (t > maxTicks) maxTicks = t;
             }
             catch
             {
-                // 文件可能正被写入/删除，本轮视为不稳定
+                // 文件可能正被写入/删除，本轮视为不稳定（size 不变会导致稳定计数清零）
             }
         }
 
-        return (count, size, maxTicks);
+        return (count, size);
     }
 
     /// <summary>

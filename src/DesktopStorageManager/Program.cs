@@ -6,13 +6,30 @@ using DesktopStorageManager.Utils;
 static class Program
 {
     private const string MutexName = "TreasureMouse_SingleInstance";
+    // 已有实例运行时，第二个进程用此事件通知它“把主界面弹出来/置前”，而不是直接静默退出
+    private const string ShowEventName = "TreasureMouse_ShowEvent";
     private static Mutex? s_mutex;
+    private static EventWaitHandle? s_showEvent;
 
     [STAThread]
     static void Main()
     {
         s_mutex = new Mutex(true, MutexName, out bool createdNew);
-        if (!createdNew) return;
+        if (!createdNew)
+        {
+            // 已有实例在运行（驻留托盘）：通知它弹出主界面，然后本进程退出。
+            // 否则用户点击快捷方式会“毫无反应”，误以为程序打不开。
+            try
+            {
+                using var ev = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+                ev.Set();
+            }
+            catch { }
+            return;
+        }
+
+        // 创建“显示主界面”事件，供已有实例监听（第二个进程会 Signal 它）
+        s_showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
 
         Logger.Info("程序启动");
         ApplicationConfiguration.Initialize();
@@ -24,10 +41,64 @@ static class Program
         EnableHotReload();
 #endif
 
+        // 启动自愈：若开机自启项被写成了 Debug 热加载临时副本路径
+        // （%TEMP%\TreasureMouseHot\...，历史 bug 遗留），自动修正为当前正式 exe 路径。
+        FixAutoStartPath();
+
+        // 解析命令行参数：--migrate 表示以管理员身份提权重启后直接打开「软件迁移」页
+        var args = Environment.GetCommandLineArgs();
+        bool openRelocation = args.Any(a => string.Equals(a, "--migrate", StringComparison.OrdinalIgnoreCase));
+
         // 进入系统托盘，并启动即打开主界面（联动记录页，已融入原欢迎页的内容）；
         // 无论点击快捷方式、开机自启动还是安装完成后运行，都直接展示主页面。
-        Application.Run(new TrayAppContext());
+        Application.Run(new TrayAppContext(openRelocation, s_showEvent));
         Logger.Info("程序退出");
+    }
+
+    /// <summary>
+    /// 自启路径自愈：设置页保存时曾用 Application.ExecutablePath 直接写自启注册表，
+    /// 若当时运行在 Debug 热加载临时副本（%TEMP%\TreasureMouseHot\&lt;guid&gt;\）里，
+    /// 自启项就会指向临时目录的旧版本——开机后旧版先占单实例锁，用户双击新安装版
+    /// 只会唤醒旧窗口，看起来"更新永远不生效"。此处在每次启动时检测并纠正。
+    /// </summary>
+    private static void FixAutoStartPath()
+    {
+        try
+        {
+            var exePath = Application.ExecutablePath;
+            var tempHot = Path.Combine(Path.GetTempPath(), "TreasureMouseHot");
+            // 当前进程若本身就在热加载副本里运行，不做任何写入（避免再次污染）
+            if (exePath.StartsWith(tempHot, StringComparison.OrdinalIgnoreCase)) return;
+
+            // 清理旧的注册表 Run 自启项（历史遗留：会弹 UAC 且与任务计划双触发）
+            try
+            {
+                using var runKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                runKey?.DeleteValue("DesktopStorageManager", false);
+            }
+            catch { /* 忽略：注册表项可能不存在 */ }
+
+            // 若任务计划已存在但指向失效路径（热加载副本/已删除），重写为当前正式 exe
+            var cur = AutoStartHelper.GetTargetPath();
+            if (cur != null && (cur.StartsWith(tempHot, StringComparison.OrdinalIgnoreCase) || !File.Exists(cur)))
+            {
+                AutoStartHelper.Enable(exePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("[自启] 修正自启路径失败", ex);
+        }
+    }
+
+    /// <summary>
+    /// 释放单实例互斥锁。用于「以管理员身份重新运行」场景：当前（非管理员）实例在拉起
+    /// 提权后的新进程后调用，使新进程能顺利获取锁，随后当前实例退出。
+    /// </summary>
+    public static void ReleaseSingleInstance()
+    {
+        try { s_mutex?.ReleaseMutex(); } catch { }
     }
 
 #if DEBUG

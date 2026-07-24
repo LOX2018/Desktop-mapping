@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using DesktopStorageManager.Config;
 using DesktopStorageManager.Services;
 using DesktopStorageManager.Utils;
@@ -30,6 +30,7 @@ public class LinkageRecordsForm : Form
     private readonly Action? _onSettingsApplied;
     private readonly OperationService _op = new();
     private readonly string _desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+    private LinkageManageForm? _embeddedManage; // 内嵌的「管理联动记录」页：切换显示，不弹独立窗体
 
     private Label _statTotal = null!;
     private Label _statValid = null!;
@@ -134,7 +135,7 @@ public class LinkageRecordsForm : Form
         };
         _lblVersion = new Label
         {
-            Text = "v2.30 · 洛克斯个人开发",
+            Text = "v2.56 · 洛克斯个人开发",
             Font = Theme.FontSubtitle,
             ForeColor = Color.FromArgb(210, 224, 255),
             Location = new Point(80, 54),
@@ -758,6 +759,19 @@ public class LinkageRecordsForm : Form
         Logger.Info("切换到软件迁移页面");
     }
 
+    /// <summary>
+    /// 由托盘菜单「软件迁移」调用：确保主窗体可见并切换/进入到软件迁移页，
+    /// 不再在外部弹独立窗体。软件迁移的「已迁移记录」管理界面即此页。
+    /// </summary>
+    public void ShowRelocationPage()
+    {
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        if (!Visible) Show();
+        BringToFront();
+        Activate();
+        OpenRelocation();
+    }
+
     private (string? shortcutPath, string? targetPath) GetSelected()
     {
         if (_dgv.SelectedRows.Count == 0) return (null, null);
@@ -786,8 +800,14 @@ public class LinkageRecordsForm : Form
 
     private void OpenManage()
     {
-        using var f = new LinkageManageForm(_store, () => RefreshData());
-        f.ShowDialog(this);
+        // 改为在主窗体内切换显示，不再弹独立窗体（与「软件迁移」按钮一致）
+        if (_embeddedManage == null || _embeddedManage.IsDisposed)
+        {
+            _embeddedManage = new LinkageManageForm(_store, () => RefreshData());
+            _embeddedManage.RequestReturn += (_, _) => ShowMainContent();
+        }
+        ShowChildPage(_embeddedManage);
+        Logger.Info("切换到联动记录管理页面");
     }
 
     /// <summary>

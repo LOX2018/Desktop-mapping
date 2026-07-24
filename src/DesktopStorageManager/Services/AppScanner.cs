@@ -100,12 +100,20 @@ public static class AppScanner
         }
         if (string.IsNullOrWhiteSpace(location) || !Directory.Exists(location)) return null;
 
-        // 过滤系统关键目录，避免误列 Windows/驱动等不可迁移项（ProgramData 深层仍可能是可迁移应用，放行）
+        // 过滤系统关键目录 / 安装包缓存，避免误列不可迁移项。
+        // 注意：许多 MSI/Burn/WiX 安装器的 DisplayIcon 指向 Package Cache 里的 setup.exe，
+        // InstallLocation 为空时会被上面的 DisplayIcon 回退当成「安装目录」——其实只是卸载包缓存，
+        // 不是真正软件目录（VC++ 运行库、.NET SDK、PowerToys 安装器等）。必须剔除。
         var full = Path.GetFullPath(location).TrimEnd('\\');
         if (full.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase))
             return null;
         if (full.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.System), StringComparison.OrdinalIgnoreCase))
             return null;
+        string lower = full.ToLowerInvariant();
+        if (lower.Contains(@"\package cache\") || lower.EndsWith(@"\package cache"))
+            return null;
+        if (lower.Contains(@"\programdata\"))
+            return null; // 与迁移侧 CheckDangerousPath(ProgramData=Blocked) 对齐，勿先列出再禁止
 
         long estKb = appKey.GetValue("EstimatedSize") is int kb ? kb : 0;
 

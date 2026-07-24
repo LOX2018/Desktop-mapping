@@ -23,3 +23,8 @@ logs/
 
 ## Installer output
 installer/
+
+## Build logs & local release output
+build_log.txt
+build_release_log.txt
+release/

@@ -133,17 +133,26 @@ public static class Junction
 
         try
         {
+            // Mount point reparse：路径必须用 \??\ 前缀（内核 NT 对象路径）。
             string substitute = target.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase)
                 ? target
-                : @"\??\" + target;
-            string printName = target;
+                : @"\??\" + Path.GetFullPath(target);
+            string printName = Path.GetFullPath(target);
 
             var subBytes = Encoding.Unicode.GetBytes(substitute);
             var printBytes = Encoding.Unicode.GetBytes(printName);
 
-            int headerSize = Marshal.SizeOf<REPARSE_DATA_BUFFER>();
-            int pathBufSize = subBytes.Length + 2 + printBytes.Length + 2; // 各含 null 终止
-            int totalSize = headerSize + pathBufSize;
+            // REPARSE_DATA_BUFFER 布局：
+            //   公共头 8 字节（Tag + ReparseDataLength + Reserved）
+            //   + MountPoint 头 8 字节（四个 USHORT）
+            //   + PathBuffer（Substitute\0 + Print\0）
+            // 之前把 ReparseDataLength 只写成 PathBuffer 字节数（漏了 8），
+            // 导致 DeviceIoControl(FSCTL_SET_REPARSE_POINT) 恒失败——日志「设置重解析点失败」。
+            const int commonHeaderSize = 8;   // Tag + DataLength + Reserved
+            const int mountPointHeader = 8;   // 四个 USHORT
+            int pathBufSize = subBytes.Length + 2 + printBytes.Length + 2; // 各含 UTF-16 null
+            int reparseDataLength = mountPointHeader + pathBufSize;
+            int totalSize = commonHeaderSize + reparseDataLength;
 
             IntPtr buf = Marshal.AllocHGlobal(totalSize);
             try
@@ -151,7 +160,7 @@ public static class Junction
                 var header = new REPARSE_DATA_BUFFER
                 {
                     ReparseTag = IO_REPARSE_TAG_MOUNT_POINT,
-                    ReparseDataLength = (ushort)pathBufSize,
+                    ReparseDataLength = (ushort)reparseDataLength,
                     Reserved = 0,
                     SubstituteNameOffset = 0,
                     SubstituteNameLength = (ushort)subBytes.Length,
@@ -159,7 +168,7 @@ public static class Junction
                     PrintNameLength = (ushort)printBytes.Length
                 };
                 Marshal.StructureToPtr(header, buf, false);
-                IntPtr pathBuf = IntPtr.Add(buf, headerSize);
+                IntPtr pathBuf = IntPtr.Add(buf, commonHeaderSize + mountPointHeader);
                 Marshal.Copy(subBytes, 0, pathBuf, subBytes.Length);
                 Marshal.WriteInt16(IntPtr.Add(pathBuf, subBytes.Length), 0);
                 var printPos = IntPtr.Add(pathBuf, subBytes.Length + 2);
@@ -168,7 +177,8 @@ public static class Junction
 
                 if (!DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, (uint)totalSize, IntPtr.Zero, 0, out _, IntPtr.Zero))
                 {
-                    Logger.Error($"设置重解析点失败（Junction 创建失败）: {linkPath}");
+                    int err = Marshal.GetLastWin32Error();
+                    Logger.Error($"设置重解析点失败（Junction 创建失败）: {linkPath} (Win32={err})");
                     return false;
                 }
                 Logger.Info($"Junction 创建成功: {linkPath} -> {target}");

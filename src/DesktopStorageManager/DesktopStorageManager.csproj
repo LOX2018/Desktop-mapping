@@ -8,9 +8,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>TreasureMouse</AssemblyName>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
-    <Version>2.30.0</Version>
-    <FileVersion>2.30.0.0</FileVersion>
-    <AssemblyVersion>2.30.0.0</AssemblyVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>2.56.0</Version>
+    <FileVersion>2.56.0.0</FileVersion>
+    <AssemblyVersion>2.56.0.0</AssemblyVersion>
     <Authors>洛克斯个人开发</Authors>
     <Product>藏宝鼠</Product>
     <Description>桌面文件自动归档管理工具</Description>
