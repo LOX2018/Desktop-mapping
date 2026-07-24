@@ -1,5 +1,49 @@
 # 更新日志 (CHANGELOG)
 
+## v2.56 (2026-07-25)
+
+### 修复 (Fixes)
+
+- **修复开机自启后归档丢失**：归档目标盘（D:/网络盘/移动盘）开机后约 13 秒才就绪，此间创建的文件被 watcher 捕获、移动失败且被永久标记为已处理、再不重试。`TrayAppContext` 新增启动期「归档就绪」缓冲：后台轮询所有目标盘根（`DriveInfo.IsReady`，每 500ms，上限 30 秒），就绪前到达的待归档项先缓冲，盘就绪后自动释放并重跑归档，文件不再丢失。版本号 bump 到 v2.56（`藏宝鼠_Setup_v2.56.exe`）。
+
+## v2.55 (2026-07-25)
+
+### 改进 (Improvements)
+
+- **管理页「关闭」按钮着色**：由默认灰改为与「删除选中」一致的主题蓝色（`MakeBtn("关闭", true)`）。版本号 bump 到 v2.55。
+
+## v2.53 / v2.54 (2026-07-25)
+
+### 改进 (Improvements)
+
+- **主窗体内嵌切换**：「管理」与「软件迁移」改为在**主窗体内嵌切换**（子窗体 `TopLevel=false` / `FormBorderStyle=None` / `Dock=Fill`），不再弹独立窗口；子页用「关闭/返回」(`RequestReturn` 事件) 切回主页面。`OpenManage`/`OpenRelocation` 缓存子窗体实例，`ShowMainContent` 统一 Dispose。版本号 bump 到 v2.53 / v2.54。
+
+## v2.51 (2026-07-24)
+
+### 改进 (Improvements)
+
+- **开机自启改任务计划程序**：因程序已 `requireAdministrator`，从 `HKCU\Run` 启动必弹 UAC、开机那一瞬没点「是」就静默失败。新增 `AutoStartHelper`（`schtasks /SC ONLOGON /RL HIGHEST`，任务名 `TreasureMouseAutoStart`），开机自动以最高权限拉起；`UpdateAutoStart`/`FixAutoStartPath` 均走它并清理旧 `HKCU\Run` 项。`/TR` 用 `ArgumentList` 精确传带引号 exe 路径。
+
+## v2.49 (2026-07-24)
+
+### 修复 (Fixes)
+
+- **修复「修复不生效」根因——自启指向热加载旧副本**：开机自启注册表项指向 `%TEMP%\TreasureMouseHot\<guid>\TreasureMouse.exe`（Debug 热加载副本），旧版先占单实例 Mutex，新装版本只是唤醒旧窗口，导致 v2.46~v2.48 的迁移记录修复「看起来永远不生效」。修复：① `UpdateAutoStart` 检测 exe 位于 `TreasureMouseHot` 时跳过写入；② `Program.FixAutoStartPath()` 启动自愈，自启项指向热加载副本或路径不存在时自动改写为当前 exe 路径。
+
+## v2.46 ~ v2.48 (2026-07-24)
+
+### 修复 (Fixes)
+
+- **修复「软件迁移记录表格空白」**：开机自启后「已迁移记录」表格空白（挪动正常）。排查确认记录文件 `relocation_history.json` 路径与字段均兼容，非数据问题。v2.46 改 Load 触发 + 记录优先独立刷新；v2.47 加 `[迁移]` 诊断日志；v2.48 加固 `RefreshHistory` 为 `Load` 内最前且完全独立，并 `BeginInvoke` 在布局完成后二次重刷（防御内嵌 `TopLevel=false` 子窗体 Load 时控件未布局导致行已加但不绘制）。
+
+## v2.45 (2026-07-24)
+
+### 修复 (Fixes)
+
+- **修复开机后约 10 分钟无法自动挪动 + 迁移一直异常**：`DesktopFolderWatcher.WaitUntilStable` 文件夹快照去掉「修改时间」维度（仅文件数+总大小，避开 OneDrive/Defender 元数据触碰误判），`RequiredStableChecks` 2→3、`MaxStableWaitMs` 10min→90s。
+- **修复解压竞态（解压一部分就被挪走一部分）**：新增批量收口——就绪项入 `_readyBatch`，`Timer` 设 `BurstSettleMs=1200` 静默窗口，整批稳定后 `FlushReadyBatch` 统一回调；`Stop()` 释放定时器。
+- **修复迁移开机必败**：`HasEnoughSpace` 对未就绪盘返回 true（误判空间充足）。新增 `CheckTargetDisk` 区分未就绪/空间不足，`Migrate` 对未就绪盘重试等待约 16 秒；`CheckOccupancy` 遇共享冲突 `Thread.Sleep(800)` 复测一次，避开开机扫描瞬时误报。
+
 ## v2.44 (2026-07-14)
 
 ### 改进 (Enhancements)
